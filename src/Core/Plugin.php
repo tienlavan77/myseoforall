@@ -39,6 +39,7 @@ final class Plugin
 
     /** @var list<Module> */
     private array $modules;
+    private ?\MySeoForAll\Index\ContentIndexModule $contentIndex = null;
 
     /**
      * Composes the foundation services and module list without contacting external APIs.
@@ -87,6 +88,12 @@ final class Plugin
             new \MySeoForAll\AI\AiSettingsController($aiSettings)
         );
         $this->container->set(HookDispatcher::class, $dispatcher);
+        $indexRepository = new \MySeoForAll\Index\ContentIndexRepository();
+        $this->contentIndex = new \MySeoForAll\Index\ContentIndexModule(
+            new \MySeoForAll\Index\ContentIndexer($indexRepository, new \MySeoForAll\Index\ContentElementParser()),
+            $indexRepository,
+            $dispatcher
+        );
         $this->modules = $modules ?? [
             new AdminModule($configuration, $environment, $options, fn (): array => $this->health(), $dispatcher, null, $this->container->get(\MySeoForAll\AI\AiSettingsController::class)),
             new WooCommerceModule($dispatcher),
@@ -104,6 +111,7 @@ final class Plugin
             return;
         }
 
+        if ($this->contentIndex !== null) $this->contentIndex->register();
         foreach ($this->modules as $module) {
             $module->register();
         }
@@ -112,6 +120,7 @@ final class Plugin
                 $module->boot();
             }
         }
+        if ($this->contentIndex !== null) $this->contentIndex->boot();
 
         $this->booted = true;
     }
@@ -316,6 +325,7 @@ final class Plugin
         $options = new OptionStore();
         $existing = $options->get(Configuration::OPTION_KEY, null);
         $repository = new \MySeoForAll\AI\AiSettingsRepository($options);
+        \MySeoForAll\Index\ContentIndexSchema::install(null, $options);
         if ($existing === null || $existing === false || $existing === []) {
             $options->update(Configuration::OPTION_KEY, Configuration::defaults());
         } else {
