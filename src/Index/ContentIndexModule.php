@@ -13,7 +13,7 @@ final class ContentIndexModule implements Module
     private bool $busy = false;
 
     /** Business purpose: compose index services and lifecycle seams. Technical behavior: accept pure collaborators and an optional source loader for offline tests. */
-    public function __construct(private ContentIndexer $indexer, private ContentIndexRepository $repository, private ?HookDispatcher $dispatcher = null, private mixed $sourceLoader = null) {}
+    public function __construct(private ContentIndexer $indexer, private ContentIndexRepository $repository, private ?HookDispatcher $dispatcher = null, private mixed $sourceLoader = null, private mixed $autosaveGuard = null, private mixed $revisionGuard = null) {}
 
     /** Business purpose: expose the already-composed index services. Technical behavior: keep registration side-effect free. */
     public function register(): void {}
@@ -31,7 +31,7 @@ final class ContentIndexModule implements Module
 
     /** Business purpose: synchronize a post, page or product after save. Technical behavior: reject autosave, revisions and auto-drafts before loading or writing source data. */
     public function onSavePost($postId,$post=null,$update=true): void
-    { if($this->busy||$this->isAutosave()||$this->isRevision()||$this->busy)return;$raw=$this->loadPost((int)$postId,$post);if(!is_array($raw))return;$type=(string)($raw['post_type']??$raw['object_type']??'');if(!in_array($type,['post','page','product'],true)||($raw['post_status']??'publish')==='auto-draft')return;$this->busy=true;try{$this->indexer->index(['object_type'=>$type,'object_id'=>(int)$postId,'status'=>(string)($raw['post_status']??'publish'),'source'=>$raw]);}finally{$this->busy=false;} }
+    { if($this->busy||$this->isAutosave((int)$postId)||$this->isRevision((int)$postId))return;$raw=$this->loadPost((int)$postId,$post);if(!is_array($raw))return;$type=(string)($raw['post_type']??$raw['object_type']??'');if(!in_array($type,['post','page','product'],true)||($raw['post_status']??'publish')==='auto-draft')return;$this->busy=true;try{$this->indexer->index(['object_type'=>$type,'object_id'=>(int)$postId,'status'=>(string)($raw['post_status']??'publish'),'source'=>$raw]);}finally{$this->busy=false;} }
 
     /** Business purpose: remove a post-family document when trashed or deleted. Technical behavior: use the exact allowlisted post type and object ID. */
     public function onDeletePost($postId): void
@@ -57,8 +57,10 @@ final class ContentIndexModule implements Module
     private function taxonomyType(string $taxonomy): ?string { return ['category'=>'category','post_tag'=>'tag','product_cat'=>'product_category'][$taxonomy]??null; }
 
     /** Business purpose: avoid indexing autosaves. Technical behavior: call the WordPress guard only when available. */
-    private function isAutosave(): bool { return function_exists('wp_is_post_autosave')&&wp_is_post_autosave(); }
+    private function isAutosave(int $postId): bool
+    { if (is_callable($this->autosaveGuard)) return (bool) ($this->autosaveGuard)($postId); return (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) || (function_exists('wp_is_post_autosave') && (bool) wp_is_post_autosave($postId)); }
 
     /** Business purpose: avoid indexing revisions. Technical behavior: call the WordPress guard only when available. */
-    private function isRevision(): bool { return function_exists('wp_is_post_revision')&&wp_is_post_revision(); }
+    private function isRevision(int $postId): bool
+    { if (is_callable($this->revisionGuard)) return (bool) ($this->revisionGuard)($postId); return function_exists('wp_is_post_revision') && (bool) wp_is_post_revision($postId); }
 }

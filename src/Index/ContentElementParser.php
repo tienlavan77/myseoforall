@@ -15,7 +15,9 @@ final class ContentElementParser
         preg_match_all($pattern, $source, $matches, PREG_OFFSET_CAPTURE);
         if ($matches[0] === []) {
             $offset = 0;
-            foreach (preg_split('/\R/u', $source) ?: [] as $line => $text) {
+            foreach (preg_split('/\R/u', $source, -1, PREG_SPLIT_OFFSET_CAPTURE) ?: [] as $line => $part) {
+                $text = (string) ($part[0] ?? '');
+                $offset = (int) ($part[1] ?? 0);
                 if (trim($text) !== '') {
                     $type = $section === 'term_description' ? 'description' : 'p';
                     $elements[] = $this->record($section, count($elements), $type, $text, $source, $offset, (int) $line, (int) $line, null, $text);
@@ -51,11 +53,22 @@ final class ContentElementParser
             $name = (string) ($source['title'] ?? $source['name'] ?? '');
             $result = [$this->record('term_name', 0, 'term_name', $name, $name, 0, 0, 0, null, $name)];
             $description = $this->parse((string) ($source['description'] ?? ''), 'term_description');
+            $base = count($result);
+            foreach ($description as &$element) {
+                if ($element['parent_element_id'] !== null) $element['parent_element_id'] += $base;
+            }
+            unset($element);
             return $this->reindex(array_merge($result, $description));
         }
         $result = $this->parse((string) ($source['content'] ?? $source['post_content'] ?? ''), 'content');
         if ($objectType === 'product') {
-            $result = array_merge($result, $this->parse((string) ($source['short_description'] ?? $source['post_excerpt'] ?? ''), 'short_description'));
+            $short = $this->parse((string) ($source['short_description'] ?? $source['post_excerpt'] ?? ''), 'short_description');
+            $base = count($result);
+            foreach ($short as &$element) {
+                if ($element['parent_element_id'] !== null) $element['parent_element_id'] += $base;
+            }
+            unset($element);
+            $result = array_merge($result, $short);
         }
         return $this->reindex($result);
     }
