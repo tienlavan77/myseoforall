@@ -131,6 +131,9 @@ final class WooCommerceProductReader
             if (!isset($source['resource_type']) && isset($source['type'])) {
                 $source['resource_type'] = $source['type'];
             }
+            if (in_array($source['resource_type'] ?? null, ['simple', 'variable'], true)) {
+                $source['resource_type'] = 'product';
+            }
             if (($source['resource_type'] ?? null) === 'variation') {
                 $source['variation'] = $this->dropNulls([
                     'id' => $source['id'] ?? null,
@@ -160,7 +163,7 @@ final class WooCommerceProductReader
         $rawId = $read($raw, 'get_id');
         $rawType = $read($raw, 'get_type');
         $type = is_string($rawType) ? trim($rawType) : '';
-        $type = $type === 'simple' ? 'product' : $type;
+        $type = in_array($type, ['simple', 'variable'], true) ? 'product' : $type;
         if (!$this->isExactPositiveId($rawId)) {
             return ['resource_type' => $type, 'id' => $rawId];
         }
@@ -238,17 +241,24 @@ final class WooCommerceProductReader
      */
     private function payloadSource(array $source, string $type): array
     {
+        foreach (['product_name', 'description', 'short_description'] as $field) {
+            if ($this->containsPrivateText($this->normalizeText((string) ($source[$field] ?? '')))) {
+                throw new \InvalidArgumentException('private content rejected by privacy policy');
+            }
+        }
+        foreach (['title', 'meta_description'] as $field) {
+            if ($this->containsPrivateText($this->normalizeText((string) ($source['seo'][$field] ?? '')))) {
+                throw new \InvalidArgumentException('private content rejected by privacy policy');
+            }
+        }
         $payload = [
             'id' => $source['id'] ?? null,
-            'product_name' => $source['product_name'] ?? '',
-            'description' => $this->projectionText($source['description'] ?? ($source['short_description'] ?? '')),
-            'short_description' => $source['short_description'] ?? null,
-            'sku' => $source['sku'] ?? null,
-            'price' => $this->priceValue($source),
-            'stock' => $this->normalizedStock($source),
-            'attributes' => $this->attributes($source['attributes'] ?? null),
-            'offer' => $this->offer($source),
-            'url' => $source['url'] ?? null,
+            'product_name' => $this->projectionText((string) ($source['product_name'] ?? '')),
+            'description' => $this->projectionText((string) ($source['description'] ?? ($source['short_description'] ?? ''))),
+            'short_description' => isset($source['short_description']) ? $this->projectionText((string) $source['short_description']) : null,
+            'sku' => $source['sku'] ?? null, 'price' => $this->priceValue($source),
+            'stock' => $this->normalizedStock($source), 'attributes' => $this->attributes($source['attributes'] ?? null),
+            'offer' => $this->offer($source), 'url' => $this->publicUrl($source['url'] ?? null),
             'seo' => $this->seoFields($source['seo'] ?? null),
         ];
         if ($type === 'variation') {
@@ -264,14 +274,21 @@ final class WooCommerceProductReader
     private function projectionText(string $value): string
     {
         $value = preg_replace('/<!--.*?-->/s', ' ', $value) ?? $value;
-        $value = preg_replace('/\\[[^\\]]*\\]/', ' ', $value) ?? $value;
+        $value = preg_replace('/\[[^\]]*\]/', ' ', $value) ?? $value;
         $value = strip_tags($value);
         $value = html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $value = strip_tags($value);
-        $value = preg_replace('/\\s+/u', ' ', $value) ?? $value;
+        $value = preg_replace('/\s+/u', ' ', $value) ?? $value;
         if (function_exists('mb_substr')) return trim(mb_substr(trim($value), 0, 2000, 'UTF-8'));
-        return trim(substr(trim($value), 0, 2000));
+        preg_match_all('/./us', trim($value), $matches);
+        return trim(implode('', array_slice($matches[0] ?? [], 0, 2000)));
     }
+
+    /** Normalize product text before privacy inspection and bounded projection. */
+    private function normalizeText(string $value): string { return trim(preg_replace('/\\s+/u', ' ', strip_tags(html_entity_decode(preg_replace('/<!--.*?-->/s', ' ', $value) ?? $value, ENT_QUOTES | ENT_HTML5, 'UTF-8'))) ?? $value); }
+
+    /** Reject common private data markers before text truncation reaches the provider payload. */
+    private function containsPrivateText(string $value): bool { return preg_match('/(?:[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}|\\+?\\d[\\d ().-]{7,}\\d|(?:sk-|Bearer\\s+)[A-Za-z0-9._-]{12,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----|(?:api[_-]?key|token|secret|password)\\s*[:=]\\s*\\S+|https?:\\/\\/[^\\s@]+@)/iu', $value) === 1; }
 
     /**
      * Preserve stock only when WooCommerce explicitly manages a non-negative integer quantity.
@@ -430,16 +447,33 @@ final class WooCommerceProductReader
         return $this->dropNulls($source);
     }
 
+    /** Business purpose: keep provider URLs public. Technical behavior: accept HTTP(S), reject credentials, local hosts, and private IP literals without network access. */
+    private function publicUrl($value): ?string
+    {
+        if (!is_string($value) || ($url = trim($value)) === '') return null;
+        $parts = parse_url($url);
+        if (!is_array($parts)) return null;
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = strtolower(trim((string) ($parts['host'] ?? ''), '[]'));
+        if (!in_array($scheme, ['http', 'https'], true) || isset($parts['user']) || isset($parts['pass'])
+            || $host === '' || $host === 'localhost' || str_ends_with($host, '.local') || str_ends_with($host, '.internal') || str_ends_with($host, '.localhost')) return null;
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false && filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) return null;
+        return $url;
+    }
+
     /** Filter nested SEO values to the three public fields accepted by the provider schema. */
     private function seoFields($value): ?array
     {
-        if (!is_array($value)) {
-            return null;
-        }
+        if (!is_array($value)) return null;
         $result = [];
         foreach (['title', 'meta_description', 'canonical'] as $field) {
             if (isset($value[$field]) && is_string($value[$field]) && $value[$field] !== '') {
-                $result[$field] = $value[$field];
+                if ($field === 'canonical') {
+                    $canonical = $this->publicUrl($value[$field]);
+                    if ($canonical !== null) $result['canonical'] = $canonical;
+                    continue;
+                }
+                $result[$field] = $this->projectionText($value[$field]);
             }
         }
         return $result === [] ? null : $result;
@@ -504,6 +538,6 @@ final class WooCommerceProductReader
     private function safeReason(\InvalidArgumentException $exception): string
     {
         $message = strtolower($exception->getMessage());
-        return str_contains($message, 'private') || str_contains($message, 'secret') ? 'privacy_policy' : 'payload_contract';
+        return str_contains($message, 'private') || str_contains($message, 'privacy') || str_contains($message, 'secret') ? 'privacy_policy' : 'payload_contract';
     }
 }
