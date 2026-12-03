@@ -16,6 +16,9 @@ use MySeoForAll\Core\Configuration\Configuration;
 use MySeoForAll\Core\Contracts\Module;
 use MySeoForAll\Core\Environment\EnvironmentCheck;
 use MySeoForAll\Infrastructure\WordPress\OptionStore;
+use MySeoForAll\MCP\AgentRuntimeConfig;
+use MySeoForAll\MCP\McpSettingsRepository;
+use MySeoForAll\MCP\NodeProcessManager;
 
 // Defines AdminModule class behavior for AdminModule.php.
 final class AdminModule implements Module
@@ -24,6 +27,11 @@ final class AdminModule implements Module
      * Captures the configuration, environment checker, and option boundary owned by admin screens.
      */
     private $healthProvider;
+    private ?McpSettingsRepository $mcpSettings;
+    private ?NodeProcessManager $nodeProcess;
+    private ?AgentRuntimeConfig $agentRuntimeConfig;
+    private $mcpConnectionProbe;
+    private $nonceChecker;
     private ?\MySeoForAll\Core\HookDispatcher $dispatcher;
     private $capabilityChecker;
     private ?AiSettingsController $aiController;
@@ -45,9 +53,19 @@ final class AdminModule implements Module
         $healthProvider = null,
         ?\MySeoForAll\Core\HookDispatcher $dispatcher = null,
         ?callable $capabilityChecker = null,
-        ?AiSettingsController $aiController = null
+        ?AiSettingsController $aiController = null,
+        ?McpSettingsRepository $mcpSettings = null,
+        ?NodeProcessManager $nodeProcess = null,
+        ?callable $mcpConnectionProbe = null,
+        ?callable $nonceChecker = null,
+        ?AgentRuntimeConfig $agentRuntimeConfig = null
     ) {
         $this->aiController = $aiController;
+        $this->mcpSettings = $mcpSettings;
+        $this->nodeProcess = $nodeProcess;
+        $this->agentRuntimeConfig = $agentRuntimeConfig;
+        $this->mcpConnectionProbe = $mcpConnectionProbe;
+        $this->nonceChecker = $nonceChecker;
         $this->healthProvider = is_callable($healthProvider) ? $healthProvider : null;
         $this->dispatcher = $dispatcher;
         $this->capabilityChecker = $capabilityChecker;
@@ -73,6 +91,9 @@ final class AdminModule implements Module
         if ($this->dispatcher !== null) {
             $this->dispatcher->addAction('admin_menu', [$this, 'registerMenu']);
             $this->dispatcher->addAction('admin_init', [$this, 'registerSettings']);
+            if ($this->mcpSettings !== null) {
+                $this->dispatcher->addAction('admin_post_myseo_mcp_settings', [$this, 'handleWordPressMcpAction']);
+            }
             if ($this->aiController !== null) {
                 $this->aiController->register($this->dispatcher);
             }
@@ -316,7 +337,222 @@ final class AdminModule implements Module
         if (function_exists('submit_button')) {
             submit_button('Lưu cấu hình');
         }
-        echo '</form></section></div>';
+        echo '</form></section>';
+        if ($this->mcpSettings !== null) {
+            $mcp = $this->mcpSettings();
+            $mcpStatus = isset($_GET['myseo_mcp_status']) && is_scalar($_GET['myseo_mcp_status']) ? (string) $_GET['myseo_mcp_status'] : '';
+            $mcpCode = isset($_GET['myseo_mcp_code']) && is_scalar($_GET['myseo_mcp_code']) ? (string) $_GET['myseo_mcp_code'] : '';
+            $mcpMessages = [
+                'saved' => 'Đã cập nhật trạng thái MCP và Node Agent.',
+                'forbidden' => 'Bạn không có quyền thực hiện thao tác này.',
+                'invalid_nonce' => 'Phiên biểu mẫu không hợp lệ.',
+                'proc_open_disabled' => 'Máy chủ không cho phép chạy tiến trình.',
+                'node_missing' => 'Không tìm thấy Node.js khả dụng.',
+                'start_timeout' => 'Node Agent không phản hồi kịp thời.',
+                'start_failed' => 'Không thể khởi động Node Agent.',
+                'missing_gateway_url' => 'Chưa cấu hình Gateway URL.',
+                'missing_model' => 'Chưa cấu hình model AI.',
+                'missing_credential' => 'Chưa cấu hình credential AI.',
+                'missing_mcp_token' => 'MCP Token chưa sẵn sàng.',
+                'mcp_http_401' => 'MCP Endpoint từ chối xác thực.',
+                'mcp_http_403' => 'MCP Endpoint từ chối quyền truy cập.',
+                'mcp_http_404' => 'Không tìm thấy MCP Endpoint.',
+                'mcp_http_503' => 'MCP Endpoint chưa sẵn sàng.',
+                'node_health_not_ready' => 'Node Agent chưa sẵn sàng.',
+                'test_failed' => 'Kiểm tra kết nối thất bại; xem riêng MCP Endpoint và Node Agent.'
+            ];
+            if ($mcpStatus !== '') {
+                $ok = $mcpStatus === 'ok' || $mcpStatus === 'saved';
+                $message = $mcpMessages[$mcpCode !== '' ? $mcpCode : $mcpStatus] ?? ($ok ? 'Thao tác thành công.' : 'Thao tác thất bại.');
+                echo '<p class="myseo-status" data-status="' . $this->escapeHtml($ok ? 'success' : 'error') . '">' . $this->escapeHtml($message) . '</p>';
+                if (!$ok && in_array($mcpCode, ['proc_open_disabled', 'node_missing', 'start_timeout'], true)) {
+                    echo '<p class="myseo-status" data-status="error">' . $this->escapeHtml('Gợi ý CLI: ./bin/myseo-agent start') . '</p>';
+                }
+            }
+            if (function_exists('get_transient') && function_exists('get_current_user_id')) {
+                $check = get_transient('myseo_mcp_test_result_' . (int) get_current_user_id());
+                if (is_array($check)) {
+                    foreach (['mcp'=>'MCP Endpoint','node'=>'Node Agent'] as $key=>$label) {
+                        $item = is_array($check[$key] ?? null) ? $check[$key] : [];
+                        $ok = ($item['ok'] ?? false) === true;
+                        $reason = is_string($item['reason'] ?? null) ? (string) $item['reason'] : '';
+                        $friendly = $mcpMessages[$reason] ?? ($ok ? 'OK' : 'Kiểm tra thất bại.');
+                        echo '<p class="myseo-status" data-status="' . $this->escapeHtml($ok ? 'success' : 'error') . '">' . $this->escapeHtml($label . ': ' . $friendly) . '</p>';
+                    }
+                    if (is_string($check['checked_at'] ?? null)) echo '<p class="myseo-card__hint">' . $this->escapeHtml('Checked at: ' . $check['checked_at']) . '</p>';
+                    if (function_exists('delete_transient')) delete_transient('myseo_mcp_test_result_' . (int) get_current_user_id());
+                }
+            }
+            echo '<section class="myseo-card myseo-card--secondary"><h2>' . $this->escapeHtml('MCP Agent') . '</h2>';
+            echo '<p class="myseo-card__hint">' . $this->escapeHtml('Chỉ Administrator được bật MCP và Node Agent. Secret không được hiển thị lại.') . '</p>';
+            echo '<p>' . $this->escapeHtml('MCP: ' . (($mcp['mcp_enabled'] ?? false) ? 'bật' : 'tắt') . '; Agent: ' . (($mcp['node_agent_enabled'] ?? false) ? 'bật' : 'tắt')) . '</p>';
+            $actionUrl = function_exists('admin_url') ? (string) admin_url('admin-post.php') : 'admin-post.php';
+            $nonce = function_exists('wp_create_nonce') ? (string) wp_create_nonce('myseo_mcp_settings') : '';
+            $form = static function (string $action, string $label) use ($actionUrl, $nonce): void {
+                echo '<form method="post" action="' . htmlspecialchars($actionUrl, ENT_QUOTES, 'UTF-8') . '"><input type="hidden" name="action" value="myseo_mcp_settings"><input type="hidden" name="mcp_action" value="' . htmlspecialchars($action, ENT_QUOTES, 'UTF-8') . '"><input type="hidden" name="_wpnonce" value="' . htmlspecialchars($nonce, ENT_QUOTES, 'UTF-8') . '"><button type="submit" class="button">' . htmlspecialchars($label, ENT_QUOTES, 'UTF-8') . '</button></form>';
+            };
+            $form(($mcp['mcp_enabled'] ?? false) ? 'disable' : 'enable', ($mcp['mcp_enabled'] ?? false) ? 'Tắt MCP + Agent' : 'Bật MCP + Agent');
+            $form(($mcp['node_agent_enabled'] ?? false) ? 'disable_agent' : 'enable_agent', ($mcp['node_agent_enabled'] ?? false) ? 'Tắt Node Agent' : 'Bật Node Agent');
+            $form('test_connection', 'Test kết nối');
+            $form('rotate_token', 'Tạo / Xoay vòng MCP Token');
+            $tokenStatus = (($mcp['token_digest'] ?? '') !== '') ? 'Đã cấu hình (********)' : 'Chưa tạo';
+            echo '<p class="myseo-card__hint">' . $this->escapeHtml('MCP Token: ' . $tokenStatus) . '</p>';
+            if (function_exists('get_current_user_id') && function_exists('get_transient')) {
+                $once = get_transient('myseo_mcp_token_once_' . (int) get_current_user_id());
+                if (is_string($once) && $once !== '') {
+                    echo '<p class="myseo-status" data-status="success">' . $this->escapeHtml('Token mới (chỉ hiển thị một lần): ' . $once) . '</p>';
+                    if (function_exists('delete_transient')) delete_transient('myseo_mcp_token_once_' . (int) get_current_user_id());
+                }
+            }
+            echo '</section>';
+        }
+        echo '</div>';
+    }
+
+    /**
+     * Adapt the administrator MCP form to the closed action response and redirect.
+     */
+    public function handleWordPressMcpAction(): void
+    {
+        $request = function_exists('wp_unslash') ? wp_unslash($_POST ?? []) : ($_POST ?? []);
+        $result = $this->handleMcpAction(is_array($request) ? $request : []);
+        $action = is_array($request) ? (string) ($request['mcp_action'] ?? '') : '';
+        $status = (string) ($result['status'] ?? 'error');
+        $code = (string) ($result['code'] ?? '');
+        if ($action === 'test_connection') {
+            $failed = ($result['mcp']['ok'] ?? false) !== true || ($result['node']['ok'] ?? false) !== true;
+            if ($failed) {
+                $status = 'test_failed';
+                $code = (string) (($result['mcp']['ok'] ?? false) !== true
+                    ? ($result['mcp']['reason'] ?? 'mcp_http_503')
+                    : ($result['node']['reason'] ?? 'node_health_not_ready'));
+            }
+        }
+        $args=['myseo_mcp_status'=>$status,'myseo_mcp_code'=>$code];
+        if(($result['token_once']??false)===true)$args['myseo_mcp_token_once']='1';
+        $url=function_exists('admin_url')?(string)admin_url('options-general.php?page=myseo-for-all'):'options-general.php';
+        if(function_exists('add_query_arg'))$url=add_query_arg($args,$url);
+        if (function_exists('wp_safe_redirect')) { wp_safe_redirect($url); exit; }
+    }
+
+    /**
+     * Return a redacted MCP and Node Agent settings snapshot for administrators.
+     */
+    public function mcpSettings(): array
+    {
+        return $this->mcpSettings === null ? ['mcp_enabled'=>false,'node_agent_enabled'=>false,'token_updated_at'=>null] : $this->mcpSettings->load();
+    }
+
+    /**
+     * Handle an administrator-only MCP toggle with nonce and fail-closed process lifecycle.
+     */
+    public function handleMcpAction(array $request): array
+    {
+        if (!$this->isAdmin()) return ['status' => 'error', 'code' => 'forbidden', 'http_status' => 403];
+        $nonce = (string) ($request['_wpnonce'] ?? $request['_ajax_nonce'] ?? '');
+        if (!$this->validAdminNonce($nonce)) return ['status' => 'error', 'code' => 'invalid_nonce', 'http_status' => 403];
+        $action = (string) ($request['mcp_action'] ?? '');
+        if ($this->mcpSettings === null) return ['status' => 'error', 'code' => 'unavailable', 'http_status' => 503];
+
+        if ($action === 'rotate_token') {
+            $token = $this->mcpSettings->rotateToken();
+            if ($this->agentRuntimeConfig !== null) $this->agentRuntimeConfig->syncMcpToken($token);
+            if (function_exists('set_transient')) {
+                $userId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+                set_transient('myseo_mcp_token_once_' . $userId, $token, 60);
+            }
+            return ['status' => 'ok', 'token' => $token, 'token_once' => true, 'http_status' => 200];
+        }
+
+        if ($action === 'enable' || $action === 'disable') {
+            $enabled = $action === 'enable';
+            if (!$enabled) {
+                if ($this->nodeProcess !== null) $this->nodeProcess->stop();
+                $this->mcpSettings->setEnabled(false);
+                $this->mcpSettings->setNodeAgentEnabled(false);
+                return ['status' => 'ok', 'mcp_enabled' => false, 'node_agent_enabled' => false, 'http_status' => 200];
+            }
+
+            if ($this->agentRuntimeConfig !== null) {
+                $ready = $this->agentRuntimeConfig->buildProcessEnv();
+                if (($ready['ok'] ?? false) !== true) {
+                    return ['status' => 'error', 'code' => (string) ($ready['reason'] ?? 'runtime_unavailable'), 'cli_hint' => './bin/myseo-agent start', 'http_status' => 503];
+                }
+            }
+            if ($this->nodeProcess === null) {
+                return ['status' => 'error', 'code' => 'unavailable', 'cli_hint' => './bin/myseo-agent start', 'http_status' => 503];
+            }
+
+            $this->mcpSettings->setEnabled(true);
+            $start = $this->nodeProcess->start();
+            $health = ($start['ok'] ?? false) === true ? $this->nodeProcess->health() : ['ok' => false, 'reason' => (string) ($start['reason'] ?? 'start_failed')];
+            $mcp = is_callable($this->mcpConnectionProbe) ? ($this->mcpConnectionProbe)() : ['ok' => false, 'reason' => 'unavailable'];
+            if (($start['ok'] ?? false) !== true || ($health['ok'] ?? false) !== true || ($mcp['ok'] ?? false) !== true) {
+                $this->nodeProcess->stop();
+                $this->mcpSettings->setEnabled(false);
+                $this->mcpSettings->setNodeAgentEnabled(false);
+                $failure = ($start['ok'] ?? false) !== true
+                    ? $start
+                    : ((($health['ok'] ?? false) !== true) ? $health : $mcp);
+                return ['status' => 'error', 'code' => (string) ($failure['reason'] ?? 'connection_failed'), 'cli_hint' => './bin/myseo-agent start', 'http_status' => 503];
+            }
+            $this->mcpSettings->setNodeAgentEnabled(true);
+            return ['status' => 'ok', 'mcp_enabled' => true, 'node_agent_enabled' => true, 'http_status' => 200];
+        }
+
+        if ($action === 'enable_agent' || $action === 'disable_agent') {
+            $enabled = $action === 'enable_agent';
+            if ($enabled && $this->agentRuntimeConfig !== null) {
+                $ready = $this->agentRuntimeConfig->buildProcessEnv();
+                if (($ready['ok'] ?? false) !== true) return ['status' => 'error', 'code' => (string) ($ready['reason'] ?? 'runtime_unavailable'), 'http_status' => 503];
+            }
+            if ($enabled) {
+                $result = $this->nodeProcess === null ? ['ok' => false, 'reason' => 'unavailable'] : $this->nodeProcess->start();
+                if (($result['ok'] ?? false) !== true) return ['status' => 'error', 'code' => (string) ($result['reason'] ?? 'start_failed'), 'cli_hint' => './bin/myseo-agent start', 'http_status' => 503];
+                $health = $this->nodeProcess->health();
+                if (($health['ok'] ?? false) !== true) {
+                    $this->nodeProcess->stop();
+                    return ['status' => 'error', 'code' => (string) ($health['reason'] ?? 'node_health_not_ready'), 'cli_hint' => './bin/myseo-agent start', 'http_status' => 503];
+                }
+            } elseif ($this->nodeProcess !== null) {
+                $this->nodeProcess->stop();
+            }
+            $this->mcpSettings->setNodeAgentEnabled($enabled);
+            return ['status' => 'ok', 'node_agent_enabled' => $enabled, 'http_status' => 200];
+        }
+
+        if ($action === 'test_connection') {
+            $mcp = is_callable($this->mcpConnectionProbe) ? ($this->mcpConnectionProbe)() : ['ok' => false, 'reason' => 'unavailable'];
+            $node = $this->nodeProcess === null ? ['ok' => false, 'reason' => 'unavailable'] : $this->nodeProcess->health();
+            $result = ['status' => 'ok', 'mcp' => $this->safeConnection($mcp), 'node' => $this->safeConnection($node), 'checked_at' => gmdate('c'), 'http_status' => 200];
+            if (function_exists('set_transient')) {
+                $uid = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+                set_transient('myseo_mcp_test_result_' . $uid, ['mcp' => $result['mcp'], 'node' => $result['node'], 'checked_at' => $result['checked_at']], 60);
+            }
+            return $result;
+        }
+        return ['status' => 'error', 'code' => 'invalid_action', 'http_status' => 400];
+    }
+
+    /** Return only safe connection status fields for the admin diagnostics surface. */
+    private function safeConnection(mixed $value): array
+    {
+        $value=is_array($value)?$value:[];return ['ok'=>($value['ok']??false)===true,'status'=>is_string($value['status']??null)?$value['status']:'unknown','reason'=>is_string($value['reason']??null)?preg_replace('/[^a-z0-9_:-]/i','',(string)$value['reason']):null];
+    }
+
+    /**
+     * Check the administrator policy through the injected seam or WordPress capability API.
+     */
+    private function isAdmin(): bool { return is_callable($this->capabilityChecker) ? ($this->capabilityChecker)('manage_options')===true : function_exists('current_user_can')&&current_user_can('manage_options'); }
+
+    /**
+     * Check an admin nonce without exposing raw verification errors.
+     */
+    private function validAdminNonce(string $nonce): bool
+    {
+        if ($nonce === '') return false;
+        if (is_callable($this->nonceChecker)) return (bool) ($this->nonceChecker)($nonce, 'myseo_mcp_settings');
+        return function_exists('wp_verify_nonce') && (bool) wp_verify_nonce($nonce, 'myseo_mcp_settings');
     }
 
     /**

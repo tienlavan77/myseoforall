@@ -141,7 +141,12 @@ final class AiSettingsRepository
         $static = $this->gateway->validateStaticUrl($url);
         if (($static['status'] ?? 'invalid') !== 'ok') throw new RuntimeException('gateway_policy_rejected');
         $url = (string) ($static['url'] ?? $url);
-        $prompts = ['seo_analysis' => 'Return JSON with exactly {"findings":[{"code":"","severity":"info|warning|error","message":"","field":"","evidence":"","suggested_fix":""}]}', 'title_meta_suggestion' => 'Return JSON with exactly {"target_field":"title|meta_description","value":"","language":"vi|en","provenance":"wordpress|woocommerce|rank_math|editor"}', 'product_description_draft' => 'Return JSON with exactly {"target":"product","content":"","language":"vi|en","provenance":"wordpress|woocommerce|rank_math|editor","uses_commercial_facts":false}'];
+        $jsonRules = 'Return exactly one raw JSON object starting with { and ending with }; never use Markdown code fences, prose, extra keys, or email, phone, token, or secret data. ';
+        $prompts = [
+            'seo_analysis' => $jsonRules . 'Use exactly the findings array with FINDING_CODES title_missing|title_length|meta_description_missing|meta_description_length|content_missing|heading_primary_count|heading_structure_missing|canonical_missing|image_alt_missing|internal_links_missing|product_fields_missing, FINDING_FIELDS title|meta_description|content|canonical|images|internal_links|product, and SEVERITIES info|warning|error.',
+            'title_meta_suggestion' => $jsonRules . 'Use exactly target_field, value, language, provenance; value must be one plain-text line of at most 300 characters with no HTML or fence.',
+            'product_description_draft' => $jsonRules . 'Use exactly target, content, language, provenance, uses_commercial_facts; uses_commercial_facts must be false, do not invent commercial facts, and do not use HTML or fences.',
+        ];
         if (!isset($prompts[$task])) throw new RuntimeException('provider_disabled');
         $body = ['model' => $settings['default_model'], 'max_tokens' => 2048, 'temperature' => 0.2, 'system' => $prompts[$task], 'messages' => [['role' => 'user', 'content' => json_encode(['task' => $task, 'context' => $context], JSON_THROW_ON_ERROR)]]];
         $headers = ['Content-Type' => 'application/json; charset=utf-8', 'Accept' => 'application/json', 'anthropic-version' => '2023-06-01'];
@@ -166,6 +171,18 @@ final class AiSettingsRepository
             }
         } finally { unset($credential, $headers, $body); }
         throw new RuntimeException('transport_failed');
+    }
+
+    /** Resolve the minimal gateway configuration required by the local Agent runtime without exposing it through a generic getter. */
+    public function resolveAgentGatewayConfig(): array
+    {
+        $loaded=$this->load(); $s=$loaded['settings']??[];
+        if (($s['base_url']??'')==='') return ['ok'=>false,'reason'=>'missing_gateway_url'];
+        if (($s['default_model']??'')==='') return ['ok'=>false,'reason'=>'missing_model'];
+        $key=$this->environmentCredential();
+        if ($key===null && is_array($s['credential_envelope']??null)) { try {$key=$this->decryptCredential($s['credential_envelope']);} catch (RuntimeException) {$key=null;} }
+        if (!is_string($key)||$key==='') return ['ok'=>false,'reason'=>'missing_credential'];
+        return ['ok'=>true,'base_url'=>(string)$s['base_url'],'model'=>(string)$s['default_model'],'api_key'=>$key];
     }
 
     /** @return array{status:string} */

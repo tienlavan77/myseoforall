@@ -23,7 +23,7 @@ final class SeoContext
             'id', 'title', 'content', 'excerpt', 'meta_description', 'url',
             'canonical', 'images', 'categories', 'tags', 'attributes', 'sku',
             'price', 'stock', 'currency', 'availability', 'offer', 'variation',
-            'internal_links', 'seo',
+            'internal_links', 'links', 'media', 'focus_keyword', 'slug', 'seo',
         ];
 
         $values = [

@@ -20,6 +20,18 @@ final class ContentIndexRepository
     public function writeCount(): int { return $this->writeCount; }
 
     /** Business purpose: find one source document without cross-type collisions. Technical behavior: query wpdb when present, otherwise match the composite in-memory key. */
+    /** Find one indexed document by its stable numeric identifier. */
+    public function findDocumentById(int $id): ?array
+    {
+        if ($id <= 0) return null;
+        if ($this->db !== null && method_exists($this->db, 'get_row')) {
+            $table = $this->table('myseo_index_documents');
+            $format = defined('ARRAY_A') ? constant('ARRAY_A') : 'ARRAY_A';
+            return $this->db->get_row($this->prepare("SELECT * FROM {$table} WHERE id = %d LIMIT 1", [$id]), $format) ?: null;
+        }
+        return $this->documents[$id] ?? null;
+    }
+
     public function findDocument(string $objectType, int $objectId): ?array
     {
         if ($this->db !== null) {
@@ -97,7 +109,7 @@ final class ContentIndexRepository
             $sql = "SELECT * FROM {$this->table('myseo_content_index')} WHERE " . implode(' AND ', $where) . ' ORDER BY section, element_index';
             $rows = $this->db->get_results($this->prepare($sql, $args), defined('ARRAY_A') ? constant('ARRAY_A') : 'ARRAY_A'); return is_array($rows) ? $rows : [];
         }
-        $result = array_values(array_filter($this->elements, fn ($element): bool => (int) $element['document_id'] === $documentId)); if (($filters['include_blocked'] ?? false) !== true) $result = array_values(array_filter($result, fn ($element): bool => $element['privacy_status'] === 'clean')); if (isset($filters['section'])) $result = array_values(array_filter($result, fn ($element): bool => $element['section'] === $filters['section'])); usort($result, fn ($a, $b): int => [$a['section'], $a['element_index']] <=> [$b['section'], $b['element_index']]); return $result;
+        $result = array_values(array_filter($this->elements, fn ($element): bool => (int) $element['document_id'] === $documentId)); if (($filters['include_blocked'] ?? false) !== true) $result = array_values(array_filter($result, fn ($element): bool => $element['privacy_status'] === 'clean')); if (isset($filters['section'])) $result = array_values(array_filter($result, fn ($element): bool => $element['section'] === $filters['section'])); if (isset($filters['element_type'])) $result = array_values(array_filter($result, fn ($element): bool => ($element['element_type'] ?? null) === $filters['element_type'])); if (isset($filters['line_start'])) $result = array_values(array_filter($result, fn ($element): bool => (int) ($element['line_start'] ?? 0) >= (int) $filters['line_start'])); if (isset($filters['line_end'])) $result = array_values(array_filter($result, fn ($element): bool => (int) ($element['line_end'] ?? 0) <= (int) $filters['line_end'])); usort($result, fn ($a, $b): int => [$a['section'], $a['element_index']] <=> [$b['section'], $b['element_index']]); return $result;
     }
 
     /** Business purpose: search clean indexed text without exposing blocked content. Technical behavior: use wpdb full-text-compatible matching or a bounded in-memory substring search. */
@@ -105,12 +117,14 @@ final class ContentIndexRepository
     {
         $query = trim($query); if ($query === '') return [];
         if ($this->db !== null && method_exists($this->db, 'get_results')) {
-            $where = ['privacy_status = %s', 'text_content LIKE %s']; $args = ['clean', '%' . $query . '%'];
-            if (isset($filters['section'])) { $where[] = 'section = %s'; $args[] = (string) $filters['section']; }
-            $sql = "SELECT * FROM {$this->table('myseo_content_index')} WHERE " . implode(' AND ', $where) . ' LIMIT %d'; $args[] = max(1, min(100, (int) ($filters['limit'] ?? 100)));
+            $where = ['e.privacy_status = %s', 'e.text_content LIKE %s']; $args = ['clean', '%' . $query . '%'];
+            if (isset($filters['section'])) { $where[] = 'e.section = %s'; $args[] = (string) $filters['section']; }
+            $join = '';
+            if (isset($filters['taxonomy'])) { $join = ' JOIN ' . $this->table('myseo_index_documents') . ' d ON d.id = e.document_id'; $where[] = 'd.taxonomy = %s'; $args[] = (string) $filters['taxonomy']; }
+            $sql = "SELECT e.* FROM {$this->table('myseo_content_index')} e{$join} WHERE " . implode(' AND ', $where) . ' LIMIT %d'; $args[] = max(1, min(100, (int) ($filters['limit'] ?? 100)));
             return (array) $this->db->get_results($this->prepare($sql, $args), defined('ARRAY_A') ? constant('ARRAY_A') : 'ARRAY_A');
         }
-        $ids = array_fill_keys(array_map(fn ($document): int => (int) $document['id'], $this->listDocuments($filters))); return array_values(array_filter($this->elements, fn ($element): bool => isset($ids[(int) $element['document_id']]) && $element['privacy_status'] === 'clean' && stripos((string) $element['text_content'], $query) !== false));
+        $ids = array_fill_keys(array_map(fn ($document): int => (int) $document['id'], $this->listDocuments($filters)), true); return array_values(array_filter($this->elements, fn ($element): bool => isset($ids[(int) $element['document_id']]) && $element['privacy_status'] === 'clean' && stripos((string) $element['text_content'], $query) !== false));
     }
 
     /** Business purpose: expose storage counters for deterministic tests. Technical behavior: return aggregate document and element counts. */

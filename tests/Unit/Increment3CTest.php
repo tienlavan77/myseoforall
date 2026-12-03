@@ -221,6 +221,19 @@ final class Increment3CTest extends TestCase
         self::assertStringNotContainsString('<em>Saved & title</em>', $html);
         self::assertSame(3, substr_count($empty, '__saved-item--empty" data-seo-field='));
         $script = $xpath->evaluate('string(//script)');
+        $artifact = __DIR__ . '/../fixtures/myseo-agent-rendered.js';
+        if (!is_dir(dirname($artifact))) mkdir(dirname($artifact), 0777, true);
+        self::assertNotFalse(file_put_contents($artifact, $script));
+        $provenance = [
+            'source_path' => 'src/SEO/Runtime/EditorPreviewController.php',
+            'source_sha256' => hash_file('sha256', dirname(__DIR__, 2) . '/src/SEO/Runtime/EditorPreviewController.php'),
+            'html_sha256' => hash('sha256', $html),
+            'script_sha256' => hash('sha256', $script),
+            'artifact_path' => 'tests/fixtures/myseo-agent-rendered.js',
+            'extraction' => 'DOMDocument/XPath script text from renderMetabox output',
+            'generated_at' => gmdate('c'),
+        ];
+        self::assertNotFalse(file_put_contents(dirname($artifact) . '/myseo-agent-rendered.provenance.json', json_encode($provenance, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL));
         foreach (['loading', 'alert--error', 'alert--success', 'compare', 'compare-card',
             'preview-actions', 'confirm', 'apply-feedback'] as $class) {
             self::assertStringContainsString("myseo-for-all-metabox__$class", $script);

@@ -36,6 +36,9 @@ use MySeoForAll\WooCommerce\WooCommerceModule;
 final class Plugin
 {
     private bool $booted = false;
+    private HookDispatcher $dispatcher;
+    private $mcpModule = null;
+    private static ?\MySeoForAll\MCP\NodeProcessManager $nodeProcessManager = null;
 
     /** @var list<Module> */
     private array $modules;
@@ -62,6 +65,7 @@ final class Plugin
         $configuration ??= new Configuration((array) $options->get(Configuration::OPTION_KEY, []));
         $environment ??= new EnvironmentCheck();
         $dispatcher ??= HookDispatcher::shared();
+        $this->dispatcher = $dispatcher;
 
         $this->container->set(Configuration::class, $configuration);
         $this->container->set(EnvironmentCheck::class, $environment);
@@ -88,14 +92,84 @@ final class Plugin
             new \MySeoForAll\AI\AiSettingsController($aiSettings)
         );
         $this->container->set(HookDispatcher::class, $dispatcher);
+        $mcpSettings = new \MySeoForAll\MCP\McpSettingsRepository($options);
+        $runtimeConfig = new \MySeoForAll\MCP\AgentRuntimeConfig($aiSettings, $mcpSettings, $options);
+        $this->container->set(\MySeoForAll\MCP\AgentRuntimeConfig::class, $runtimeConfig);
+        self::$nodeProcessManager = new \MySeoForAll\MCP\NodeProcessManager(
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            [$runtimeConfig, 'buildProcessEnv'],
+            [$runtimeConfig, 'internalToken']
+        );
+        $this->container->set(\MySeoForAll\MCP\McpSettingsRepository::class, $mcpSettings);
+        $this->container->set(\MySeoForAll\MCP\NodeProcessManager::class, self::$nodeProcessManager);
+        $agentStream = new \MySeoForAll\MCP\AgentStreamController(
+            $mcpSettings,
+            self::$nodeProcessManager,
+            null,
+            new \MySeoForAll\AI\Contracts\AiOutputValidator(),
+            null,
+            null,
+            null,
+            null,
+            null,
+            [$runtimeConfig, 'internalToken']
+        );
+        $this->container->set(\MySeoForAll\MCP\AgentStreamController::class, $agentStream);
         $indexRepository = new \MySeoForAll\Index\ContentIndexRepository();
+        $mcpRegistry = new \MySeoForAll\MCP\McpToolRegistry([
+            new \MySeoForAll\MCP\ListContentTool($indexRepository),
+            new \MySeoForAll\MCP\GetContentOutlineTool($indexRepository),
+            new \MySeoForAll\MCP\ReadContentElementsTool($indexRepository),
+            new \MySeoForAll\MCP\SearchContentIndexTool($indexRepository),
+            new \MySeoForAll\MCP\ProductSeoContextTool($indexRepository, new \MySeoForAll\SEO\Runtime\WooCommerceProductReader()),
+            new \MySeoForAll\MCP\AnalyzeSeoRulesTool($indexRepository, new \MySeoForAll\SEO\Analysis\LocalSeoAnalyzer()),
+            new \MySeoForAll\MCP\RankMathSeoContextTool($indexRepository, new \MySeoForAll\Integrations\RankMath\RankMathReadAdapter()),
+        ]);
+        $mcpAuth = new \MySeoForAll\MCP\McpAuth($mcpSettings);
+        $mcpController = new \MySeoForAll\MCP\McpHttpController(
+            $mcpAuth,
+            new \MySeoForAll\MCP\McpJsonRpcDispatcher($mcpRegistry)
+        );
+        $mcpConnectionProbe = static function () use ($mcpController, $runtimeConfig): array {
+            $token = $runtimeConfig->mcpToken();
+            if (!is_string($token) || $token === '') {
+                return ['ok' => false, 'reason' => 'missing_mcp_token'];
+            }
+            $request = new class($token) {
+                public function __construct(private string $token) {}
+                /** Business purpose: expose the probe bearer token to the MCP boundary. Technical behavior: return one authorization header without exposing it elsewhere. */
+                public function get_headers(): array { return ['Authorization' => ['Bearer ' . $this->token]]; }
+                /** Business purpose: issue the MCP initialization probe. Technical behavior: return a fixed JSON-RPC request body. */
+                public function get_body(): string {
+                    return (string) json_encode([
+                        'jsonrpc' => '2.0',
+                        'id' => 'probe',
+                        'method' => 'initialize',
+                        'params' => [],
+                    ], JSON_UNESCAPED_SLASHES);
+                }
+            };
+            $response = $mcpController->handle($request);
+            $status = is_array($response)
+                ? (int) ($response['status'] ?? 0)
+                : (method_exists($response, 'get_status') ? (int) $response->get_status() : 0);
+            if ($status === 200) return ['ok' => true, 'status' => 'ok'];
+            $reasons = [401 => 'mcp_http_401', 403 => 'mcp_http_403', 404 => 'mcp_http_404', 503 => 'mcp_http_503'];
+            return ['ok' => false, 'status' => (string) $status, 'reason' => $reasons[$status] ?? 'mcp_http_503'];
+        };
+        $this->mcpModule = new \MySeoForAll\MCP\McpModule($mcpController, $dispatcher);
         $this->contentIndex = new \MySeoForAll\Index\ContentIndexModule(
             new \MySeoForAll\Index\ContentIndexer($indexRepository, new \MySeoForAll\Index\ContentElementParser()),
             $indexRepository,
             $dispatcher
         );
         $this->modules = $modules ?? [
-            new AdminModule($configuration, $environment, $options, fn (): array => $this->health(), $dispatcher, null, $this->container->get(\MySeoForAll\AI\AiSettingsController::class)),
+            new AdminModule($configuration, $environment, $options, fn (): array => $this->health(), $dispatcher, null, $this->container->get(\MySeoForAll\AI\AiSettingsController::class), $mcpSettings, self::$nodeProcessManager, $mcpConnectionProbe, null, $runtimeConfig),
             new WooCommerceModule($dispatcher),
             new SeoModule($this->container, $dispatcher),
             new RankMathModule($this->container, $dispatcher),
@@ -121,6 +195,11 @@ final class Plugin
             }
         }
         if ($this->contentIndex !== null) $this->contentIndex->boot();
+        if ($this->mcpModule !== null) { $this->mcpModule->register(); $this->mcpModule->boot(); }
+        if ($this->container->has(\MySeoForAll\MCP\AgentStreamController::class)) {
+            $agent = $this->container->get(\MySeoForAll\MCP\AgentStreamController::class);
+            $this->dispatcher->addAction('wp_ajax_myseo_agent_stream', [$agent, 'handleWordPressRequest'], 10, 1);
+        }
 
         $this->booted = true;
     }
@@ -338,6 +417,12 @@ final class Plugin
      */
     public static function deactivate(): void
     {
-        // Deactivation deliberately preserves configuration and user data.
+        if (self::$nodeProcessManager !== null) {
+            self::$nodeProcessManager->stop();
+        }
+        $options = new OptionStore();
+        $settings = new \MySeoForAll\MCP\McpSettingsRepository($options);
+        $settings->setEnabled(false);
+        $settings->setNodeAgentEnabled(false);
     }
 }

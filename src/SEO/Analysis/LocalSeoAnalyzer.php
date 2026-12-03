@@ -217,7 +217,153 @@ final class LocalSeoAnalyzer
         }
     }
 
+    /**
+     * Build a bounded report shared by MCP and editor surfaces.
+     * @return array{findings:list<array<string,mixed>>,groups:array<string,list<array<string,mixed>>>,metrics:array<string,int|float>}
+     */
+    public function analyzeReport(SeoContext $context): array
+    {
+        $findings = $this->analyze($context);
+        $seo = is_array($context->get('seo', [])) ? $context->get('seo', []) : [];
+        $keyword = trim($this->scalarText($context->get('focus_keyword', $seo['focus_keyword'] ?? '')));
+        $title = $this->scalarText($context->get('title'));
+        $rawContent = $this->scalarText($context->get('content'));
+        $content = strip_tags($rawContent);
+        $slug = trim($this->scalarText($context->get('slug', $context->get('url', ''))));
+        if ($slug !== '' && $this->textLength($slug) > 75) {
+            $findings[] = $this->finding('url_too_long', 'warning', 'Đường dẫn/slug dài hơn 75 ký tự.', 'slug', $this->textLength($slug));
+        }
+        $wordCount = $this->wordCount($content);
+        $density = 0.0;
+        $contains = static function (string $haystack, string $needle): bool {
+            return $needle !== '' && (function_exists('mb_stripos') ? mb_stripos($haystack, $needle) !== false : stripos($haystack, $needle) !== false);
+        };
+        if ($keyword !== '') {
+            $normalizedKeyword = $this->normalizeKeyword($keyword);
+            $normalizedSlug = $this->normalizeKeyword($slug);
+            $keywordRules = [
+                [$title, 'keyword_in_title_missing', 'title'],
+                [$this->scalarText($context->get('meta_description')), 'keyword_in_meta_missing', 'meta_description'],
+                [$normalizedSlug, 'keyword_in_url_missing', 'slug'],
+                [trim(substr($content, 0, 300)), 'keyword_in_intro_missing', 'content'],
+                [$content, 'keyword_in_content_missing', 'content'],
+            ];
+            foreach ($keywordRules as [$haystack, $code, $field]) {
+                $needle = $code === 'keyword_in_url_missing' ? $normalizedKeyword : $keyword;
+                if ($haystack !== '' && !$contains($haystack, $needle)) $findings[] = $this->finding($code, 'warning', 'Focus keyword chưa xuất hiện ở vị trí được kiểm tra.', $field, $keyword);
+            }
+            $occurrences = $this->keywordOccurrences($content, $keyword);
+            $density = $wordCount > 0 ? round(($occurrences / $wordCount) * 100, 2) : 0.0;
+            if ($wordCount > 0 && $occurrences === 0) $findings[] = $this->finding('keyword_density_zero', 'warning', 'Mật độ focus keyword bằng 0.', 'content', $density);
+            elseif ($density > 2.5) $findings[] = $this->finding('keyword_density_high', 'warning', 'Mật độ focus keyword vượt ngưỡng 2.5%.', 'content', $density);
+            if (!preg_match('/<h[2-4]\b[^>]*>.*?'.preg_quote($keyword, '/').'.*?<\/h[2-4]>/isu', $rawContent)) $findings[] = $this->finding('keyword_in_subheading_missing', 'warning', 'Focus keyword chưa xuất hiện trong subheading.', 'content', $keyword);
+        } else {
+            $findings[] = $this->finding('focus_keyword_missing', 'warning', 'Chưa cung cấp focus keyword.', 'focus_keyword', null);
+        }
+        $images = is_array($context->get('images', [])) ? $context->get('images', []) : [];
+        $missingAlt = 0; $hasKeywordAlt = false;
+        foreach ($images as $image) {
+            $alt = is_array($image) ? trim($this->scalarText($image['alt'] ?? '')) : '';
+            if ($alt === '') $missingAlt++;
+            if ($keyword !== '' && $contains($alt, $keyword)) $hasKeywordAlt = true;
+        }
+        if ($keyword !== '' && $images !== [] && !$hasKeywordAlt) $findings[] = $this->finding('keyword_in_image_alt_missing', 'warning', 'Không có alt hình ảnh chứa focus keyword.', 'images', $keyword);
+        $links = is_array($context->get('links', $context->get('internal_links', []))) ? $context->get('links', $context->get('internal_links', [])) : [];
+        $internal = $external = 0; $externalDofollow = false;
+        $baseHost = $this->urlHost($this->scalarText($context->get('url', '')));
+        foreach ($links as $link) {
+            if (!is_array($link) || !$this->isPublicUrl($this->scalarText($link['url'] ?? ''))) continue;
+            if ($baseHost !== '' && $this->urlHost($this->scalarText($link['url'])) === $baseHost) $internal++;
+            else { $external++; $rel = strtolower($this->scalarText($link['rel'] ?? '')); if (!str_contains($rel, 'nofollow')) $externalDofollow = true; }
+        }
+        if ($external > 0 && !$externalDofollow) $findings[] = $this->finding('external_dofollow_missing', 'warning', 'Tất cả liên kết ngoài đều nofollow.', 'links', $external);
+        $h1 = $h2 = 0;
+        preg_match_all('/<h1\b[^>]*>/i', $rawContent, $m1);
+        preg_match_all('/<h2\b[^>]*>/i', $rawContent, $m2);
+        $h1 = count($m1[0] ?? []); $h2 = count($m2[0] ?? []);
+        $paragraphs = preg_split('#\R\s*\R|</p>|<p\b[^>]*>#i', $rawContent) ?: [];
+        $longParagraphs = 0;
+        foreach ($paragraphs as $paragraph) {
+            $plainParagraph = trim(strip_tags((string) $paragraph));
+            if ($plainParagraph !== '' && $this->wordCount($plainParagraph) > 120) $longParagraphs++;
+        }
+        if ($longParagraphs > 0) $findings[] = $this->finding('paragraph_too_long', 'warning', 'Có đoạn văn dài hơn 120 từ.', 'content', $longParagraphs);
+        if ($wordCount >= 300 && $h2 === 0) $findings[] = $this->finding('long_content_missing_h2', 'warning', 'Nội dung dài chưa có H2.', 'content', $wordCount);
+        $media = $context->get('media', []);
+        $hasMedia = $images !== [] || (is_array($media) && $media !== []) || preg_match('/<(img|video|iframe)\b/i', $rawContent) === 1;
+        if (!$hasMedia) $findings[] = $this->finding('rich_media_missing', 'info', 'Nội dung chưa có hình ảnh hoặc media.', 'content', null);
+        $type = $this->scalarText($context->get('type', 'post'));
+        $threshold = $type === 'page' ? 200 : ($type === 'product' ? 100 : 300);
+        if ($wordCount > 0 && $wordCount < $threshold) $findings[] = $this->finding('content_word_count_low', 'warning', 'Số từ nội dung thấp hơn ngưỡng khuyến nghị.', 'content', ['actual' => $wordCount, 'minimum' => $threshold]);
+        if ($title !== '' && $keyword !== '' && $contains($title, $keyword) && mb_strlen($title) > 0 && mb_stripos($title, $keyword) >= (int) ceil(mb_strlen($title) / 2)) $findings[] = $this->finding('keyword_not_in_title_start', 'info', 'Focus keyword không nằm ở nửa đầu tiêu đề.', 'title', $keyword);
+        if ($title !== '' && !preg_match('/\d/u', $title)) $findings[] = $this->finding('title_missing_number', 'info', 'Tiêu đề chưa có chữ số.', 'title', null);
+        $powerWords = ['hướng dẫn', 'bí quyết', 'tối ưu', 'chi tiết', 'hiệu quả', 'ultimate', 'guide', 'best', 'complete', 'proven', 'essential'];
+        $hasPower = false; foreach ($powerWords as $power) if ($contains($title, $power)) { $hasPower = true; break; }
+        if ($title !== '' && !$hasPower) $findings[] = $this->finding('title_missing_power_word', 'info', 'Tiêu đề chưa có power word.', 'title', null);
+        $groups = ['basic_seo' => [], 'additional' => [], 'title_readability' => [], 'content_readability' => []];
+        foreach ($findings as $finding) $groups[$this->groupForCode((string) ($finding['code'] ?? ''))][] = $finding;
+        return ['findings' => array_values($findings), 'groups' => $groups, 'metrics' => [
+            'word_count' => $wordCount, 'keyword_density' => $density, 'h1_count' => $h1, 'h2_count' => $h2,
+            'internal_links' => $internal, 'external_links' => $external, 'images_missing_alt' => $missingAlt, 'long_paragraphs' => $longParagraphs,
+        ]];
+    }
+
+    /** Map every finding code to one stable report group. */
+    private function groupForCode(string $code): string
+    {
+        $basic = ['focus_keyword_missing', 'title_missing', 'title_invalid', 'meta_description_missing', 'meta_description_invalid', 'meta_description_length', 'content_missing', 'content_invalid', 'keyword_in_title_missing', 'keyword_in_meta_missing', 'keyword_in_url_missing', 'keyword_in_intro_missing', 'keyword_in_content_missing', 'content_word_count_low'];
+        $title = ['title_length', 'keyword_not_in_title_start', 'title_missing_number', 'title_missing_power_word'];
+        $content = ['paragraph_too_long', 'h1_missing', 'h1_multiple', 'heading_skipped_level', 'long_content_missing_h2', 'rich_media_missing', 'heading_primary_count', 'heading_hierarchy', 'heading_structure_missing'];
+        if (in_array($code, $title, true)) return 'title_readability';
+        if (in_array($code, $content, true)) return 'content_readability';
+        if (in_array($code, $basic, true)) return 'basic_seo';
+        return 'additional';
+    }
+
+    /** Normalize Vietnamese and ASCII keyword text for slug comparisons. */
+    private function normalizeKeyword(string $value): string
+    {
+        $value = trim($value);
+        $value = strtr($value, [
+            'đ' => 'd', 'Đ' => 'D',
+            'á' => 'a', 'à' => 'a', 'ả' => 'a', 'ã' => 'a', 'ạ' => 'a', 'ă' => 'a', 'ắ' => 'a', 'ằ' => 'a', 'ẳ' => 'a', 'ẵ' => 'a', 'ặ' => 'a', 'â' => 'a', 'ấ' => 'a', 'ầ' => 'a', 'ẩ' => 'a', 'ẫ' => 'a', 'ậ' => 'a',
+            'é' => 'e', 'è' => 'e', 'ẻ' => 'e', 'ẽ' => 'e', 'ẹ' => 'e', 'ê' => 'e', 'ế' => 'e', 'ề' => 'e', 'ể' => 'e', 'ễ' => 'e', 'ệ' => 'e',
+            'í' => 'i', 'ì' => 'i', 'ỉ' => 'i', 'ĩ' => 'i', 'ị' => 'i',
+            'ó' => 'o', 'ò' => 'o', 'ỏ' => 'o', 'õ' => 'o', 'ọ' => 'o', 'ô' => 'o', 'ố' => 'o', 'ồ' => 'o', 'ổ' => 'o', 'ỗ' => 'o', 'ộ' => 'o', 'ơ' => 'o', 'ớ' => 'o', 'ờ' => 'o', 'ở' => 'o', 'ỡ' => 'o', 'ợ' => 'o',
+            'ú' => 'u', 'ù' => 'u', 'ủ' => 'u', 'ũ' => 'u', 'ụ' => 'u', 'ư' => 'u', 'ứ' => 'u', 'ừ' => 'u', 'ử' => 'u', 'ữ' => 'u', 'ự' => 'u',
+            'ý' => 'y', 'ỳ' => 'y', 'ỷ' => 'y', 'ỹ' => 'y', 'ỵ' => 'y',
+            'Á' => 'A', 'À' => 'A', 'Ả' => 'A', 'Ã' => 'A', 'Ạ' => 'A', 'Ă' => 'A', 'Ắ' => 'A', 'Ằ' => 'A', 'Ẳ' => 'A', 'Ẵ' => 'A', 'Ặ' => 'A', 'Â' => 'A', 'Ấ' => 'A', 'Ầ' => 'A', 'Ẩ' => 'A', 'Ẫ' => 'A', 'Ậ' => 'A',
+            'É' => 'E', 'È' => 'E', 'Ẻ' => 'E', 'Ẽ' => 'E', 'Ẹ' => 'E', 'Ê' => 'E', 'Ế' => 'E', 'Ề' => 'E', 'Ể' => 'E', 'Ễ' => 'E', 'Ệ' => 'E',
+            'Í' => 'I', 'Ì' => 'I', 'Ỉ' => 'I', 'Ĩ' => 'I', 'Ị' => 'I',
+            'Ó' => 'O', 'Ò' => 'O', 'Ỏ' => 'O', 'Õ' => 'O', 'Ọ' => 'O', 'Ô' => 'O', 'Ố' => 'O', 'Ồ' => 'O', 'Ổ' => 'O', 'Ỗ' => 'O', 'Ộ' => 'O', 'Ơ' => 'O', 'Ớ' => 'O', 'Ờ' => 'O', 'Ở' => 'O', 'Ỡ' => 'O', 'Ợ' => 'O',
+            'Ú' => 'U', 'Ù' => 'U', 'Ủ' => 'U', 'Ũ' => 'U', 'Ụ' => 'U', 'Ư' => 'U', 'Ứ' => 'U', 'Ừ' => 'U', 'Ử' => 'U', 'Ữ' => 'U', 'Ự' => 'U',
+            'Ý' => 'Y', 'Ỳ' => 'Y', 'Ỷ' => 'Y', 'Ỹ' => 'Y', 'Ỵ' => 'Y',
+        ]);
+        $transliterated = function_exists('iconv') ? iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $value) : $value;
+        $value = is_string($transliterated) ? strtolower($transliterated) : strtolower($value);
+        $value = preg_replace('/[^a-z0-9]+/i', '-', $value) ?? '';
+        return trim($value, '-');
+    }
+
+    /** Count words deterministically without network or platform helpers. */
+    private function wordCount(string $text): int
+    {
+        $text = trim(preg_replace('/\s+/u', ' ', $text) ?? '');
+        if ($text === '') return 0;
+        preg_match_all('/[\p{L}\p{N}]+/u', $text, $matches);
+        return count($matches[0] ?? []);
+    }
+
+    /** Count case-insensitive keyword occurrences without division by zero. */
+    private function keywordOccurrences(string $text, string $keyword): int
+    {
+        if ($text === '' || $keyword === '') return 0;
+        $pattern = '/' . preg_quote($keyword, '/') . '/iu';
+        return preg_match_all($pattern, $text, $matches) ?: 0;
+    }
+
     /** Build one bounded finding with the stable six-field public contract. */
+
     private function finding(string $code, string $severity, string $message, string $field, mixed $evidence, string $suggestedFix = ''): array
     {
         return ['code' => $code, 'severity' => $severity, 'message' => $message, 'field' => $field, 'evidence' => $evidence, 'suggested_fix' => $suggestedFix !== '' ? $suggestedFix : 'Rà soát và cập nhật trường này theo dữ liệu nguồn.'];

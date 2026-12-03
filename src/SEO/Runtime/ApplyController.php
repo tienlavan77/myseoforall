@@ -6,6 +6,8 @@
 declare(strict_types=1);
 namespace MySeoForAll\SEO\Runtime;
 
+use MySeoForAll\Integrations\RankMath\RankMathApplyAdapter;
+
 final class ApplyController
 {
     /** Business purpose: compose Apply dependencies. Technical description: retain platform seams for security, snapshots, ownership, and persistence. */
@@ -17,7 +19,8 @@ final class ApplyController
         private $nonceVerifier = null,
         private $ownershipResolver = null,
         private $metaRepository = null,
-        private $descriptionWriter = null
+        private $descriptionWriter = null,
+        private ?RankMathApplyAdapter $rankMathApplyAdapter = null
     ) {}
 
     /** Business purpose: process one controlled Apply request. Technical description: return a closed body and internal HTTP status. */
@@ -89,6 +92,14 @@ final class ApplyController
                 return $this->error('ownership_conflict', 409, 'Trường đang thuộc quyền sở hữu của hệ thống khác.');
             }
         }
+        if ($resource !== 'product' && in_array($field, RankMathApplyAdapter::ALLOWED_FIELDS, true)
+            && is_array($ownership) && ($ownership['owned'] ?? false) === true && $this->rankMathApplyAdapter !== null) {
+            $result = $this->rankMathApplyAdapter->apply($postId, $field, $normalized);
+            if (($result['status'] ?? null) !== 'ok') {
+                return $this->error((string) ($result['code'] ?? 'storage_failed'), 502, 'Không thể xác nhận dữ liệu đã lưu.');
+            }
+            return ['http_status' => 200, 'body' => ['status' => 'ok', 'code' => 'saved', 'message' => 'Đã áp dụng đề xuất đã xác nhận vào Rank Math.']];
+        }
         try {
             if ($field === 'description' && $resource === 'product') {
                 if ($this->descriptionWriter === null) return $this->error('storage_failed', 502, 'Không thể xác nhận dữ liệu đã lưu.');
@@ -116,6 +127,42 @@ final class ApplyController
         $request['_method'] = (string) ($_SERVER['REQUEST_METHOD'] ?? '');
         $result = $this->handleApplyRequest($request);
         if (function_exists('wp_send_json')) wp_send_json($result['body'], $result['http_status']);
+    }
+
+    /** Restore a previously applied Rank Math field after checking the request and editor permissions. */
+    public function handleRollbackRequest($request): array
+    {
+        if (!is_array($request) || ($request['_method'] ?? null) !== 'POST') return $this->error('malformed_request', 400, 'Yêu cầu khôi phục không hợp lệ.');
+        $postId = $this->positiveId($request['post_id'] ?? null);
+        if ($postId === null) return $this->error('invalid_post_id', 400, 'Mã đối tượng không hợp lệ.');
+        if (!$this->canEdit($postId)) return $this->error('forbidden', 403, 'Bạn không có quyền chỉnh sửa đối tượng này.');
+        if (!$this->validNonce($request['_ajax_nonce'] ?? ($request['_wpnonce'] ?? null))) return $this->error('invalid_nonce', 403, 'Phiên bảo mật không hợp lệ.');
+
+        $field = $request['field'] ?? null;
+        if (is_string($field) && str_starts_with($field, 'rank_math_')) return $this->error('ownership_conflict', 409, 'Không hỗ trợ khóa Rank Math trực tiếp.');
+        if (in_array($field, ['price', 'regular_price', 'sale_price', 'stock', 'stock_quantity', 'stock_status', 'sku', 'review', 'reviews', 'order', 'orders'], true)) {
+            return $this->error('protected_field', 422, 'Trường thương mại được bảo vệ.');
+        }
+        if (!in_array($field, RankMathApplyAdapter::ALLOWED_FIELDS, true)) return $this->error('unsupported_field', 400, 'Trường khôi phục không được hỗ trợ.');
+        if ($this->rankMathApplyAdapter === null) return $this->error('storage_failed', 502, 'Không thể khôi phục dữ liệu.');
+
+        $result = $this->rankMathApplyAdapter->rollback($postId, $field);
+        if ($result['status'] !== 'ok') {
+            $code = $result['code'];
+            return $this->error($code, $code === 'no_rollback_snapshot' ? 404 : 502, 'Không thể khôi phục dữ liệu.');
+        }
+        return ['http_status' => 200, 'body' => ['status' => 'ok', 'code' => 'rolled_back', 'message' => 'Đã khôi phục giá trị SEO trước đó trong Rank Math.']];
+    }
+
+    /** Dispatch the authenticated WordPress rollback request and emit its closed response body. */
+    public function handleWordPressRollbackRequest(): array
+    {
+        $request = function_exists('wp_unslash') ? wp_unslash($_POST ?? []) : ($_POST ?? []);
+        $request = is_array($request) ? $request : [];
+        $request['_method'] = (string) ($_SERVER['REQUEST_METHOD'] ?? '');
+        $result = $this->handleRollbackRequest($request);
+        if (function_exists('wp_send_json')) wp_send_json($result['body'], $result['http_status']);
+        return $result;
     }
 
     /** Business purpose: enforce object-specific authorization. Technical description: use the injected seam or WordPress capability API. */

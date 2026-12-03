@@ -1,0 +1,19 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import {fileURLToPath} from 'node:url';
+import {spawn} from 'node:child_process';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const runtime=process.env.MYSEO_AGENT_RUNTIME_DIR||path.join(process.env.TMPDIR||'/tmp','myseo-for-all-agent');
+fs.mkdirSync(runtime,{recursive:true,mode:0o700});
+const pidFile=path.join(runtime,'agent.pid'),lockFile=path.join(runtime,'agent.lock'),logFile=path.join(runtime,'agent.log');
+const port=Number(process.env.MYSEO_AGENT_PORT||4317), internalToken=process.env.MYSEO_INTERNAL_TOKEN||'';
+const redact=s=>String(s).replace(/(?:Bearer\s+|sk-[A-Za-z0-9_-]+|(?:api|mcp|internal)[_-]?token\s*[=:]\s*)\S+/gi,'[REDACTED]');
+const alive=()=>{try{const p=Number(fs.readFileSync(pidFile,'utf8'));process.kill(p,0);return p;}catch{return 0;}};
+async function waitHealthy(d){while(Date.now()<d){try{const r=await fetch('http://127.0.0.1:'+port+'/health',{headers:{'X-MySeo-Internal-Token':internalToken}});if(r.ok)return true;}catch{}await new Promise(r=>setTimeout(r,50));}return false;}
+async function start(){if(alive()){console.error('agent_already_running');process.exitCode=1;return;}let lockFd=null,logFd=null,child=null;try{lockFd=fs.openSync(lockFile,'wx',0o600);const service=path.join(root,'agent-service/server.mjs');logFd=fs.openSync(logFile,'a',0o600);child=spawn(process.env.MYSEO_NODE_BINARY||'node',[service],{detached:true,stdio:['ignore',logFd,logFd],env:process.env});fs.closeSync(logFd);logFd=null;fs.writeFileSync(pidFile,String(child.pid),{mode:0o600});child.unref();if(!await waitHealthy(Date.now()+2000)){try{process.kill(child.pid,'SIGTERM');}catch{}fs.rmSync(pidFile,{force:true});console.error('start_timeout');process.exitCode=1;return;}process.exitCode=0;}catch{if(logFd!==null)try{fs.closeSync(logFd);}catch{}if(child?.pid)try{process.kill(child.pid,'SIGTERM');}catch{}fs.rmSync(pidFile,{force:true});console.error('start_timeout');process.exitCode=1;}finally{if(lockFd!==null){try{fs.closeSync(lockFd);}catch{}fs.rmSync(lockFile,{force:true});}}}
+async function stop(){const p=alive();if(!p){fs.rmSync(pidFile,{force:true});return;}try{process.kill(p,'SIGTERM');}catch{}const d=Date.now()+2000;while(Date.now()<d&&alive())await new Promise(r=>setTimeout(r,50));fs.rmSync(pidFile,{force:true});}
+function status(){const p=alive();console.log(JSON.stringify({running:Boolean(p),pid:p||null}));}
+function logs(){try{process.stdout.write(redact(fs.readFileSync(logFile,'utf8')));}catch{}}
+const command=process.argv[2]||'status';if(command==='start')await start();else if(command==='stop')await stop();else if(command==='status')status();else if(command==='logs')logs();else{console.error('invalid_command');process.exitCode=2;}

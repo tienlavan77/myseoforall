@@ -20,6 +20,7 @@ use MySeoForAll\SEO\Runtime\ApplyFingerprint;
 use MySeoForAll\SEO\Runtime\ApplyToken;
 use MySeoForAll\SEO\Runtime\CanonicalSeoMetaRepository;
 use MySeoForAll\SEO\Runtime\WooCommerceDescriptionWriter;
+use MySeoForAll\Integrations\RankMath\RankMathApplyAdapter;
 
 final class SeoModule implements Module
 {
@@ -125,25 +126,24 @@ final class SeoModule implements Module
                     return ['post_id' => is_object($post) ? (int) ($post->ID ?? 0) : 0, 'post_type' => $type, 'status' => is_object($post) ? (string) ($post->post_status ?? '') : '', 'singular' => function_exists('is_singular') ? is_singular(['post', 'page', 'product']) : false, 'woo_available' => $this->wooAvailable()];
                 },
                 function (): array {
-                    $registry = \\MySeoForAll\\Integrations\\RankMath\\OwnershipRegistry::class;
+                    $registry = \MySeoForAll\Integrations\RankMath\OwnershipRegistry::class;
                     // \\MySeoForAll\\Integrations\\RankMath\\OwnershipRegistry::class;
                     //\\MySeoForAll\\Integrations\\RankMath\\OwnershipRegistry::class;
-                    /*\\MySeoForAll\\Integrations\\RankMath\\OwnershipRegistry::class;
                     if (!$this->container->has($registry)) return [];
-                    $resolved = $this->container->get($registry)->resolve();
+                    $resolved = $this->container->get($registry)->resolve(['site' => 'default_site', 'snapshot' => 'default_snapshot', 'observations' => [['producer' => 'myseo_for_all', 'output' => 'title_meta', 'assertion' => 'claim', 'can_emit' => true, 'evidence_state' => 'observed', 'fields' => ['title', 'meta_description', 'canonical'], 'observation_id' => 'myseo_frontend']], 'inventories' => ['title_meta' => ['source_id' => 'myseo_frontend', 'revision' => '1', 'site' => 'default_site', 'output' => 'title_meta', 'snapshot' => 'default_snapshot', 'evidence_state' => 'observed', 'complete' => true, 'producers' => ['myseo_for_all']]]]);
                     return is_array($resolved) ? ($resolved['outputs']['title_meta'] ?? []) : [];
                 },
                 function (): array {
-                    $detector = \\MySeoForAll\\Integrations\\RankMath\\RankMathDetector::class;
+                    $detector = \MySeoForAll\Integrations\RankMath\RankMathDetector::class;
                     // \\MySeoForAll\\Integrations\\RankMath\\RankMathDetector::class;
                     //\\MySeoForAll\\Integrations\\RankMath\\RankMathDetector::class;
                     return $this->container->has($detector) ? $this->container->get($detector)->detect() : ['activation' => null];
                 },
                 function (): array {
-                    if (!$this->container->has(\\MySeoForAll\\Core\\Configuration\\Configuration::class)) return [];
-                    return $this->container->get(\\MySeoForAll\\Core\\Configuration\\Configuration::class)->all();
+                    if (!$this->container->has(\MySeoForAll\Core\Configuration\Configuration::class)) return [];
+                    return $this->container->get(\MySeoForAll\Core\Configuration\Configuration::class)->all();
                 },
-                static fn (): array => []
+                null
             ));
         }
         if (!$this->container->has(WooCommerceDescriptionWriter::class)) {
@@ -208,7 +208,35 @@ final class SeoModule implements Module
                 $state = $ownershipState($postId, $resource, $field);
                 return ['owned' => ($state['requires_confirmation'] ?? false) === true, 'confirmation_required' => ($state['requires_confirmation'] ?? false) === true];
             };
-            $this->container->set(ApplyController::class, new ApplyController($this->container->get(ApplyToken::class), $fingerprint, $resolver, $this->capabilityChecker, null, $applyOwnership, $meta, $description));
+            $rankMathApply = $this->container->has(RankMathApplyAdapter::class)
+                ? $this->container->get(RankMathApplyAdapter::class) : null;
+            if ($rankMathApply === null && function_exists('metadata_exists') && function_exists('get_post_meta')
+                && function_exists('update_post_meta') && function_exists('delete_post_meta') && function_exists('wp_slash')) {
+                $rankMathApply = new RankMathApplyAdapter(
+                    static function (int $postId, string $key): mixed {
+                        return metadata_exists('post', $postId, $key) ? get_post_meta($postId, $key, true) : null;
+                    },
+                    static function (int $postId, string $key, string $value): bool {
+                        return (bool) update_post_meta($postId, $key, wp_slash($value))
+                            || (metadata_exists('post', $postId, $key) && get_post_meta($postId, $key, true) === $value);
+                    },
+                    static function (int $postId, string $key): bool {
+                        return delete_post_meta($postId, $key) || !metadata_exists('post', $postId, $key);
+                    },
+                    static fn (int $postId, string $field): mixed => get_post_meta($postId, '_myseo_rm_rollback_' . $field, true),
+                    static function (int $postId, string $field, array $snapshot): bool {
+                        $key = '_myseo_rm_rollback_' . $field;
+                        update_post_meta($postId, $key, wp_slash($snapshot));
+                        return get_post_meta($postId, $key, true) === $snapshot;
+                    },
+                    static function (int $postId, string $field): bool {
+                        $key = '_myseo_rm_rollback_' . $field;
+                        return delete_post_meta($postId, $key) || !metadata_exists('post', $postId, $key);
+                    }
+                );
+                $this->container->set(RankMathApplyAdapter::class, $rankMathApply);
+            }
+            $this->container->set(ApplyController::class, new ApplyController($this->container->get(ApplyToken::class), $fingerprint, $resolver, $this->capabilityChecker, null, $applyOwnership, $meta, $description, $rankMathApply));
         }
         if ($this->container->has(\MySeoForAll\AI\Contracts\AiProvider::class)
             && $this->container->has(\MySeoForAll\AI\AiSettingsRepository::class)) {
@@ -240,7 +268,8 @@ final class SeoModule implements Module
                         $snapshot = $this->container->has($registry) ? $this->container->get($registry)->resolve() : [];
                         $decision = $snapshot['outputs']['title_meta'] ?? [];
                         return [
-                            'rank_math_active' => ($detected['activation'] ?? null) === 'active',
+                            'rank_math_active' => ($detected['activation']['state'] ?? $detected['activation'] ?? null) === 'active',
+                            'rank_math_apply_available' => $this->container->has(RankMathApplyAdapter::class),
                             'owner' => $decision['owner'] ?? null,
                             'state' => $decision['state'] ?? null,
                         ];
@@ -248,7 +277,8 @@ final class SeoModule implements Module
                     null,
                     $applyToken,
                     $fingerprint,
-                    $resolver
+                    $resolver,
+                    fn (int $postId): array => $this->container->get(CanonicalSeoMetaRepository::class)->snapshot($postId)
                 )
             );
         }
@@ -272,6 +302,7 @@ final class SeoModule implements Module
         }
         if ($this->container->has(ApplyController::class)) {
             $this->dispatcher->addAction('wp_ajax_myseo_ai_apply', [$this->container->get(ApplyController::class), 'handleWordPressRequest'], 10, 1);
+            $this->dispatcher->addAction('wp_ajax_myseo_ai_rollback', [$this->container->get(ApplyController::class), 'handleWordPressRollbackRequest'], 10, 1);
         }
     }
 

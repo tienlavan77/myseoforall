@@ -12,6 +12,8 @@ use InvalidArgumentException;
 use MySeoForAll\Core\Container;
 use MySeoForAll\Core\HookDispatcher;
 use MySeoForAll\Core\Plugin;
+use MySeoForAll\MCP\AgentRuntimeConfig;
+use MySeoForAll\MCP\AgentStreamController;
 use MySeoForAll\Integrations\RankMath\RankMathCompatibilityMatrix;
 use MySeoForAll\Integrations\RankMath\RankMathDetector;
 use MySeoForAll\Integrations\RankMath\RankMathEnvironmentProbe;
@@ -43,6 +45,17 @@ final class RuntimeCompositionTest extends TestCase
         self::assertTrue($container->has(ProductSeoInspector::class));
         self::assertTrue($container->has(RankMathCompatibilityMatrix::class));
         self::assertFalse($health['coexistence']['write_allowed']);
+        self::assertTrue($container->has(AgentRuntimeConfig::class));
+        self::assertInstanceOf(AgentStreamController::class, $container->get(AgentStreamController::class));
+    }
+
+    /** Verify runtime composition registers a concrete MCP probe and a non-closure stream HTTP seam. */
+    public function testR16RuntimeCompositionWiresRuntimeBoundaries(): void
+    {
+        $container = new Container();
+        $plugin = new Plugin($container, null, null, null, null, new HookDispatcher());
+        self::assertTrue($container->has(AgentRuntimeConfig::class));
+        self::assertInstanceOf(AgentStreamController::class, $container->get(AgentStreamController::class));
     }
 
     /**

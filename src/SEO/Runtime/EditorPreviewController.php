@@ -26,9 +26,11 @@ final class EditorPreviewController
     private $applyToken;
     private $applyFingerprint;
     private $applySnapshotResolver;
+    private $savedSeoReader;
+    private $agentAllowedResolver;
 
     /** Construct the read-only controller with platform, security, and optional display seams. */
-    public function __construct(AiProvider $aiProvider, AiSettingsRepository $settings, ContentSeoInspector $contentInspector, ProductSeoInspector $productInspector, $capabilityChecker = null, $nonceVerifier = null, $wooAvailability = null, $resourceResolver = null, $ownershipResolver = null, $nonceFactory = null, $applyToken = null, $applyFingerprint = null, $applySnapshotResolver = null)
+    public function __construct(AiProvider $aiProvider, AiSettingsRepository $settings, ContentSeoInspector $contentInspector, ProductSeoInspector $productInspector, $capabilityChecker = null, $nonceVerifier = null, $wooAvailability = null, $resourceResolver = null, $ownershipResolver = null, $nonceFactory = null, $applyToken = null, $applyFingerprint = null, $applySnapshotResolver = null, $savedSeoReader = null, $agentAllowedResolver = null)
     {
         $this->aiProvider = $aiProvider;
         $this->settings = $settings;
@@ -43,6 +45,8 @@ final class EditorPreviewController
         $this->applyToken = $applyToken;
         $this->applyFingerprint = $applyFingerprint;
         $this->applySnapshotResolver = is_callable($applySnapshotResolver) ? $applySnapshotResolver : null;
+        $this->savedSeoReader = is_callable($savedSeoReader) ? $savedSeoReader : null;
+        $this->agentAllowedResolver = is_callable($agentAllowedResolver) ? $agentAllowedResolver : null;
     }
 
     /** Validate the closed request contract and return a seven-key success or three-key error body. */
@@ -181,15 +185,9 @@ final class EditorPreviewController
             return;
         }
         $ownership = $this->ownership();
-        $saved = $this->applySnapshotResolver !== null ? ($this->applySnapshotResolver)($postId) : [];
+        $saved = $this->savedSeoReader !== null ? ($this->savedSeoReader)($postId) : [];
         $saved = is_array($saved) ? $saved : [];
-        echo '<section class="myseo-for-all-metabox__saved-seo"><h3 class="myseo-for-all-metabox__title">Dữ liệu SEO đang lưu (My SEO For All)</h3><ul class="myseo-for-all-metabox__saved-list">';
-        foreach (['title' => 'SEO Title', 'meta_description' => 'Meta Description', 'canonical' => 'Canonical URL'] as $field => $label) {
-            $value = is_string($saved[$field] ?? null) && $saved[$field] !== '' ? $saved[$field] : 'Chưa thiết lập';
-            echo '<li class="myseo-for-all-metabox__saved-item" data-seo-field="' . $field . '"><span class="myseo-for-all-metabox__saved-label">' . $this->escape($label) . '</span><span class="myseo-for-all-metabox__saved-value">' . $this->escape($value) . '</span></li>';
-        }
-        echo '</ul></section>';
-        echo '<div class="myseo-for-all-metabox" data-ajax-url="' . $this->escape($this->ajaxUrl()) . '" data-nonce="' . $this->escape($this->nonce()) . '" data-apply-nonce="' . $this->escape($this->applyNonce()) . '" data-post-id="' . $postId . '">';
+        echo '<div class="myseo-for-all-metabox" data-ajax-url="' . $this->escape($this->ajaxUrl()) . '" data-nonce="' . $this->escape($this->nonce()) . '" data-apply-nonce="' . $this->escape($this->applyNonce()) . '" data-rank-math-target="' . (($ownership['rank_math_target'] ?? false) && $resourceType !== 'product' ? '1' : '0') . '" data-post-id="' . $postId . '">';
         echo '<style>';
         echo '.myseo-for-all-metabox{--myseo-border:#dcdcde;--myseo-muted:#646970;--myseo-blue:#2271b1;--myseo-warning:#996800;--myseo-danger:#b32d2e;color:#1d2327;font-size:13px;line-height:1.5}';
         echo '.myseo-for-all-metabox__section{background:#fff;border:1px solid var(--myseo-border);border-radius:6px;margin:0 0 16px;padding:16px}';
@@ -225,6 +223,14 @@ final class EditorPreviewController
         echo '</style>';
         echo '<section class="myseo-for-all-metabox__section myseo-for-all-metabox__ownership"><div class="myseo-for-all-metabox__section-header"><h3 class="myseo-for-all-metabox__title">' . $this->escape('Ownership / Coexistence') . '</h3><span class="myseo-for-all-metabox__status">' . $this->escape($ownership['message']) . '</span></div><p class="myseo-for-all-metabox__description">' . $this->escape($ownership['message']) . '</p></section>';
         $findings = is_array($inspection['findings'] ?? null) ? $inspection['findings'] : [];
+        $groups = [];
+        if (($inspection['seo_context'] ?? null) instanceof \MySeoForAll\SEO\Context\SeoContext) {
+            $report = (new \MySeoForAll\SEO\Analysis\LocalSeoAnalyzer())->analyzeReport($inspection['seo_context']);
+            $findings = $report['findings'];
+            $groups = $report['groups'];
+        }
+        $groupByCode = [];
+        foreach ($groups as $group => $items) foreach ($items as $item) if (is_array($item) && isset($item['code'])) $groupByCode[(string) $item['code']] = (string) $group;
         $counts = ['blocker' => 0, 'warning' => 0, 'info' => 0];
         foreach ($findings as $finding) if (is_array($finding) && isset($counts[$finding['severity'] ?? ''])) $counts[$finding['severity']]++;
         echo '<section class="myseo-for-all-metabox__section myseo-for-all-metabox__local-seo"><h3 class="myseo-for-all-metabox__title">Local SEO</h3><div class="myseo-for-all-metabox__counts" aria-label="Tóm tắt mức độ ưu tiên">';
@@ -239,12 +245,19 @@ final class EditorPreviewController
             foreach ($findings as $finding) {
                 if (!is_array($finding)) continue;
                 $severity = in_array($finding['severity'] ?? null, ['blocker', 'warning', 'info'], true) ? $finding['severity'] : 'info';
+                $group = $groupByCode[(string) ($finding['code'] ?? '')] ?? '';
                 $labels = ['blocker' => 'Cần xử lý ngay', 'warning' => 'Cảnh báo', 'info' => 'Gợi ý'];
-                echo '<li class="myseo-for-all-metabox__finding myseo-for-all-metabox__finding--' . $severity . '"><div class="myseo-for-all-metabox__finding-meta"><span class="myseo-for-all-metabox__severity">' . $this->escape($labels[$severity]) . '</span><code class="myseo-for-all-metabox__field">' . $this->escape((string) ($finding['field'] ?? '')) . '</code></div><p class="myseo-for-all-metabox__finding-message">' . $this->escape((string) ($finding['message'] ?? '')) . '</p><p class="myseo-for-all-metabox__finding-fix">' . $this->escape((string) ($finding['suggested_fix'] ?? '')) . '</p></li>';
+                echo '<li data-seo-group="' . $this->escape($group) . '" data-seo-code="' . $this->escape((string) ($finding['code'] ?? '')) . '" class="myseo-for-all-metabox__finding myseo-for-all-metabox__finding--' . $severity . '"><div class="myseo-for-all-metabox__finding-meta"><span class="myseo-for-all-metabox__severity">' . $this->escape($labels[$severity]) . '</span><code class="myseo-for-all-metabox__field">' . $this->escape((string) ($finding['field'] ?? '')) . '</code></div><p class="myseo-for-all-metabox__finding-message">' . $this->escape((string) ($finding['message'] ?? '')) . '</p><p class="myseo-for-all-metabox__finding-fix">' . $this->escape((string) ($finding['suggested_fix'] ?? '')) . '</p></li>';
             }
             echo '</ul>';
         }
         echo '</section>';
+        echo '<section class="myseo-for-all-metabox__section myseo-for-all-metabox__saved-seo"><h3 class="myseo-for-all-metabox__title">Dữ liệu SEO đang lưu (My SEO For All)</h3><ul class="myseo-for-all-metabox__saved-list">';
+        foreach (['title' => 'SEO Title', 'meta_description' => 'Meta Description', 'canonical' => 'Canonical URL'] as $field => $label) {
+            $empty = !is_string($saved[$field] ?? null) || $saved[$field] === '';
+            echo '<li class="myseo-for-all-metabox__saved-item' . ($empty ? ' myseo-for-all-metabox__saved-item--empty' : '') . '" data-seo-field="' . $field . '"><span class="myseo-for-all-metabox__saved-label">' . $this->escape($label) . '</span><span class="myseo-for-all-metabox__saved-value">' . $this->escape($empty ? 'Chưa thiết lập' : $saved[$field]) . '</span></li>';
+        }
+        echo '</ul></section>';
         $loaded = $this->settings->load();
         $settings = is_array($loaded['settings'] ?? null) ? $loaded['settings'] : [];
         $ready = ($loaded['status'] ?? null) === 'ok' && ($settings['ai_enabled'] ?? false) === true && (string) ($settings['base_url'] ?? '') !== '' && (string) ($settings['default_model'] ?? '') !== '' && (($settings['allowed_models'] ?? []) === [] || in_array($settings['default_model'], $settings['allowed_models'], true)) && in_array($this->settings->credentialStatus()['status'] ?? null, ['configured', 'environment'], true);
@@ -273,6 +286,15 @@ final class EditorPreviewController
             foreach (['seo_analysis' => 'Phân tích SEO bằng AI', 'title_meta_suggestion' => 'Gợi ý Title/Meta'] as $task => $label) echo '<button type="button" class="button myseo-ai-preview" data-task="' . $this->escape($task) . '">' . $this->escape($label) . '</button> ';
             if ($resourceType === 'product') echo '<button type="button" class="button myseo-ai-preview" data-task="product_description_draft">' . $this->escape('Soạn nháp mô tả sản phẩm') . '</button>';
             echo '</div><div class="myseo-for-all-metabox__preview-panel myseo-ai-preview-panel" aria-live="polite"></div>';
+            $agentSettings = function_exists('get_option') ? get_option('myseo_mcp_settings', []) : [];
+            $agentAllowed = $this->agentAllowedResolver !== null
+                ? ($this->agentAllowedResolver)()
+                : (function_exists('current_user_can') && current_user_can('manage_options')
+                    && is_array($agentSettings) && ($agentSettings['mcp_enabled'] ?? false) === true
+                    && ($agentSettings['node_agent_enabled'] ?? false) === true);
+            if ($agentAllowed) {
+                echo '<div class="myseo-for-all-metabox__actions myseo-agent-actions"><button type="button" class="button button-primary myseo-agent-run">Chạy Agent (SSE)</button><button type="button" class="button myseo-agent-cancel" disabled>Hủy</button></div><div class="myseo-agent-status" aria-live="polite"></div>';
+            }
             echo <<<'HTML'
 <script>
 (() => {
@@ -280,28 +302,24 @@ final class EditorPreviewController
     if (!box) return;
     const panel = box.querySelector('.myseo-ai-preview-panel');
     const buttons = box.querySelectorAll('.myseo-ai-preview');
-    const append = (parent, tag, value) => {
+    const append = (parent, tag, value, className = '') => {
         const node = document.createElement(tag);
-        node.textContent = value;
+        node.textContent = value; node.className = className;
         parent.appendChild(node);
         return node;
     };
     const showError = message => {
         panel.textContent = '';
-        append(panel, 'p', message).style.color = '#b32d2e';
+        const error = append(panel, 'p', message); error.className = 'myseo-for-all-metabox__alert myseo-for-all-metabox__alert--error';
     };
     buttons.forEach(button => button.addEventListener('click', async () => {
         buttons.forEach(control => { control.disabled = true; });
-        panel.textContent = 'Đang tải...';
+        panel.textContent = ''; const loading = append(panel, 'p', 'Đang tải...'); loading.className = 'myseo-for-all-metabox__loading';
         try {
             const response = await fetch(box.dataset.ajaxUrl, {
-                method: 'POST',
-                credentials: 'same-origin',
+                method: 'POST', credentials: 'same-origin',
                 headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
-                body: new URLSearchParams({
-                    action: 'myseo_ai_preview', post_id: box.dataset.postId,
-                    _ajax_nonce: box.dataset.nonce, task: button.dataset.task
-                })
+                body: new URLSearchParams({action: 'myseo_ai_preview', post_id: box.dataset.postId, _ajax_nonce: box.dataset.nonce, task: button.dataset.task})
             });
             const data = await response.json();
             if (!response.ok || data.status !== 'ok') {
@@ -311,33 +329,42 @@ final class EditorPreviewController
             panel.textContent = '';
             const proposal = data.proposal;
             if (data.task === 'seo_analysis') {
-                const list = append(panel, 'ul', '');
-                const colors = {error: '#b32d2e', warning: '#785000', info: '#135e96'};
+                const list = append(panel, 'ul', '', 'myseo-for-all-metabox__findings');
+                const labels = {blocker: 'Cần xử lý ngay', warning: 'Cảnh báo', info: 'Gợi ý'};
                 proposal.findings.forEach(finding => {
-                    const item = append(list, 'li', '');
-                    append(item, 'strong', finding.severity + ': ').style.color = colors[finding.severity];
-                    append(item, 'span', [finding.field, finding.message, finding.suggested_fix].filter(Boolean).join(' — '));
+                    const severity = finding.severity === 'error' ? 'blocker' : finding.severity === 'warning' ? 'warning' : 'info';
+                    const item = append(list, 'li', '', 'myseo-for-all-metabox__finding myseo-for-all-metabox__finding--' + severity);
+                    const meta = append(item, 'div', '', 'myseo-for-all-metabox__finding-meta');
+                    append(meta, 'span', labels[severity], 'myseo-for-all-metabox__severity'); append(meta, 'code', finding.field, 'myseo-for-all-metabox__field');
+                    append(item, 'p', finding.message, 'myseo-for-all-metabox__finding-message'); append(item, 'p', finding.suggested_fix, 'myseo-for-all-metabox__finding-fix');
                 });
                 if (!proposal.findings.length) append(panel, 'p', 'Không có gợi ý SEO bổ sung.');
                 return;
             }
-            const product = data.task === 'product_description_draft';
-            const value = product ? proposal.content : proposal.value;
-            const row = append(append(panel, 'table', ''), 'tr', '');
-            const current = append(row, 'td', '');
-            append(current, 'strong', product ? 'Mô tả hiện tại' : 'Hiện tại');
-            append(current, 'p', data.current[product ? 'description' : proposal.target_field] ?? 'Chưa có dữ liệu');
-            const proposed = append(row, 'td', '');
-            append(proposed, 'strong', product ? 'Bản nháp AI' : 'Đề xuất AI');
-            append(proposed, 'p', value);
-            const copy = append(panel, 'button', product ? 'Sao chép bản nháp' : 'Sao chép đề xuất');
-            copy.type = 'button';
+            const product = data.task === 'product_description_draft', targetField = product ? 'description' : proposal.target_field, value = product ? proposal.content : proposal.value;
+            const compare = append(panel, 'div', '', 'myseo-for-all-metabox__compare');
+            const current = append(compare, 'div', '', 'myseo-for-all-metabox__compare-card'), proposed = append(compare, 'div', '', 'myseo-for-all-metabox__compare-card myseo-for-all-metabox__compare-card--proposed');
+            append(current, 'strong', 'Hiện tại'); append(current, 'p', data.current[targetField] ?? 'Chưa có dữ liệu');
+            append(proposed, 'strong', 'Đề xuất AI'); append(proposed, 'p', value);
+            const rankMathTarget = !product && data.ownership_confirmation_required && box.dataset.rankMathTarget === '1';
+            let confirmBox = null;
+            if (data.apply_token && data.source_fingerprint && data.ownership_confirmation_required) { const label = append(panel, 'label', '', 'myseo-for-all-metabox__confirm'); confirmBox = document.createElement('input'); confirmBox.type = 'checkbox'; label.appendChild(confirmBox); append(label, 'span', rankMathTarget
+                ? 'Tôi xác nhận lưu trường đã chọn vào Rank Math (chỉ title, meta_description, canonical). Bản sao để khôi phục được lưu trước khi ghi.'
+                : (product ? 'Tôi xác nhận lưu mô tả sản phẩm.' : 'Tôi xác nhận lưu vào dữ liệu chuẩn của My SEO For All.')); }
+            const actions = append(panel, 'div', '', 'myseo-for-all-metabox__preview-actions');
+            const copy = append(actions, 'button', product ? 'Sao chép bản nháp' : 'Sao chép đề xuất', 'button myseo-for-all-metabox__copy'); copy.type = 'button';
             copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(value); copy.textContent = 'Đã sao chép'; } catch { copy.textContent = 'Không thể sao chép tự động'; } });
             if (data.apply_token && data.source_fingerprint) {
-                let confirmBox = null;
-                if (data.ownership_confirmation_required) { const label = append(panel, 'label', ''); confirmBox = document.createElement('input'); confirmBox.type = 'checkbox'; label.appendChild(confirmBox); append(label, 'span', ' Tôi hiểu Rank Math đang quản lý SEO và xác nhận chỉ lưu vào dữ liệu chuẩn của My SEO For All.'); }
-                const apply = append(panel, 'button', product ? 'Áp dụng mô tả sản phẩm' : 'Áp dụng vào My SEO'); apply.type = 'button'; apply.className = 'button button-primary myseo-ai-apply';
-                apply.addEventListener('click', async () => { apply.disabled = true; const payload = {action:'myseo_ai_apply',post_id:box.dataset.postId,_ajax_nonce:box.dataset.applyNonce,resource_type:data.resource_type,task:data.task,field:product?'description':proposal.target_field,'proposal[value]': value, source_fingerprint:data.source_fingerprint,apply_token:data.apply_token}; if (!data.ownership_confirmation_required || (confirmBox && confirmBox.checked)) payload.confirmation = data.ownership_confirmation_token || ''; try { const res = await fetch(box.dataset.ajaxUrl,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8'},body:new URLSearchParams(payload)}); append(panel,'p',(await res.json()).message || 'Đã xử lý yêu cầu Apply.'); } catch { append(panel,'p','Không thể gửi yêu cầu Apply.'); } finally { apply.disabled = false; } });
+                const apply = append(actions, 'button', product ? 'Áp dụng mô tả sản phẩm' : (rankMathTarget ? 'Áp dụng vào Rank Math' : 'Áp dụng vào My SEO'), 'button button-primary myseo-ai-apply'); apply.type = 'button';
+                const feedback = append(panel, 'div', '', 'myseo-for-all-metabox__apply-feedback'); feedback.setAttribute('aria-live', 'polite');
+                const alert = (ok, message) => append(feedback, 'p', message, ok ? 'myseo-for-all-metabox__alert myseo-for-all-metabox__alert--success' : 'myseo-for-all-metabox__alert myseo-for-all-metabox__alert--error');
+                apply.addEventListener('click', async () => {
+                    if (confirmBox && !confirmBox.checked) { feedback.textContent = ''; alert(false, 'Hãy tích xác nhận trước khi áp dụng.'); return; }
+                    apply.disabled = true; feedback.textContent = '';
+                    const payload = {action:'myseo_ai_apply',post_id:box.dataset.postId,_ajax_nonce:box.dataset.applyNonce,resource_type:data.resource_type,task:data.task,field:targetField,'proposal[value]':value,source_fingerprint:data.source_fingerprint,apply_token:data.apply_token};
+                    if (!data.ownership_confirmation_required || (confirmBox && confirmBox.checked)) payload.confirmation = data.ownership_confirmation_token || '';
+                    try { const res = await fetch(box.dataset.ajaxUrl,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8'},body:new URLSearchParams(payload)}); const body = await res.json(); const ok = res.ok && body.status === 'ok'; alert(ok, body.message || (ok ? 'Đã lưu thay đổi.' : 'Không thể lưu thay đổi.')); if (ok && !rankMathTarget && ['title', 'meta_description', 'canonical'].includes(targetField)) { const savedValue = box.querySelector('[data-seo-field="' + targetField + '"] .myseo-for-all-metabox__saved-value'); if (savedValue) { savedValue.textContent = value; savedValue.closest('[data-seo-field]').classList.remove('myseo-for-all-metabox__saved-item--empty'); } } } catch { alert(false, 'Không thể gửi yêu cầu Apply.'); } finally { apply.disabled = false; }
+                });
             }
         } catch {
             showError('Không thể tải bản xem trước.');
@@ -345,11 +372,60 @@ final class EditorPreviewController
             buttons.forEach(control => { control.disabled = false; });
         }
     }));
+    const agentRun = box.querySelector('.myseo-agent-run'), agentCancel = box.querySelector('.myseo-agent-cancel'), agentStatus = box.querySelector('.myseo-agent-status');
+    let agentAbort = null;
+    const agentWrite = value => { if (agentStatus) agentStatus.textContent += value + '\n'; };
+    const renderAgentResult = payload => {
+        const result = payload && payload.output;
+        if (!result || typeof result !== 'object' || Array.isArray(result)) { agentWrite('result: invalid'); return; }
+        const value = typeof result.value === 'string' ? result.value : (typeof result.content === 'string' ? result.content : null);
+        if (value === null) { agentWrite('result: invalid'); return; }
+        const compare = document.createElement('div'); compare.className = 'myseo-for-all-metabox__compare';
+        const current = document.createElement('div'); current.className = 'myseo-for-all-metabox__compare-card';
+        const proposed = document.createElement('div'); proposed.className = 'myseo-for-all-metabox__compare-card myseo-for-all-metabox__compare-card--proposed';
+        const currentLabel = document.createElement('strong'); currentLabel.textContent = 'Hiện tại';
+        const proposedLabel = document.createElement('strong'); proposedLabel.textContent = 'Đề xuất Agent';
+        const proposedText = document.createElement('p'); proposedText.textContent = value;
+        current.appendChild(currentLabel); proposed.appendChild(proposedLabel); proposed.appendChild(proposedText);
+        compare.appendChild(current); compare.appendChild(proposed);
+        if (panel) { panel.textContent = ''; panel.appendChild(compare); }
+    };
+    const handleAgentEvent = raw => {
+        const match = raw.match(/^event:\s*([^\n]+)\n(?:data:\s*(.*))?$/s);
+        if (!match) return;
+        const name = match[1].trim(); const source = match[2] || '';
+        if (name === 'result') {
+            try { renderAgentResult(JSON.parse(source)); } catch { agentWrite('result: invalid'); }
+            return;
+        }
+        let value = source;
+        try {
+            const parsed = JSON.parse(source);
+            if (parsed && typeof parsed === 'object') value = parsed.message || parsed.text || parsed.code || source;
+        } catch {}
+        if (['status', 'tool_call', 'delta'].includes(name)) agentWrite(name + ': ' + String(value));
+    };
+    if (agentRun) agentRun.addEventListener('click', async () => {
+        agentRun.disabled = true; agentCancel.disabled = false; agentStatus.textContent = ''; agentAbort = new AbortController();
+        try {
+            const response = await fetch(box.dataset.ajaxUrl, {method:'POST', credentials:'same-origin', signal:agentAbort.signal, headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8'}, body:new URLSearchParams({action:'myseo_agent_stream',post_id:box.dataset.postId,_ajax_nonce:box.dataset.nonce,task:'seo_analysis'})});
+            if (!response.ok || !response.body) throw new Error('stream_failed');
+            const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
+            while (true) {
+                const part = await reader.read(); if (part.done) break; buffer += decoder.decode(part.value, {stream:true});
+                const events = buffer.split('\n\n'); buffer = events.pop() || ''; events.forEach(handleAgentEvent);
+            }
+            buffer += decoder.decode();
+            if (buffer.trim() !== '') handleAgentEvent(buffer);
+        } catch (error) { if (error.name !== 'AbortError') agentWrite('error: Không thể kết nối Agent.'); }
+        finally { agentRun.disabled = false; agentCancel.disabled = true; agentAbort = null; }
+    });
+    if (agentCancel) agentCancel.addEventListener('click', () => { if (agentAbort) agentAbort.abort(); });
 })();
 </script>
 HTML;
-        }
         echo '</section></div>';
+    }
     }
 
     /** Resolve post type without invoking an inspector. */
@@ -368,7 +444,13 @@ HTML;
     {
         try {
             $state = is_callable($this->ownershipResolver) ? ($this->ownershipResolver)() : [];
-            if (is_array($state) && (($state['rank_math_active'] ?? false) === true)) return ['message' => 'Rank Math đang hoạt động — My SEO For All đang ở chế độ đọc thụ động và xem trước.'];
+            if (($state['rank_math_active'] ?? false) === true) {
+                return [
+                    'message' => 'Rank Math đang hoạt động — My SEO For All đang ở chế độ đọc thụ động và xem trước.',
+                    'rank_math_target' => ($state['rank_math_apply_available'] ?? false) === true
+                        && ($state['owner'] ?? null) === 'rank_math' && ($state['state'] ?? null) === 'owned',
+                ];
+            }
             $owner = is_string($state['owner'] ?? null) ? $state['owner'] : 'unknown';
             $decision = is_string($state['state'] ?? null) ? $state['state'] : 'unknown';
             return ['message' => 'Chế độ xem trước an toàn (Read-Only) — title_meta: ' . $owner . ' / ' . $decision . '.'];
